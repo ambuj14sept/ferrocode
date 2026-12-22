@@ -1,0 +1,15 @@
+{
+  "name": "ferrocode-e2e",
+  "private": true,
+  "description": "End-to-end tests for ferrocode: against a mock GitHub API, and with the native helper",
+  "scripts": {
+    "test": "node run.js",
+    "test:terminal": "node terminal.js",
+    "test:refused": "node refused.js",
+    "test:themes": "node themes.js",
+    "smoke": "node smoke_github.js"
+  },
+  "dependencies": {
+    "puppeteer-core": "^24.0.0"
+  }
+}

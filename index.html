@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ferrocode</title>
+    <!-- The "Fe" mark of the title bar, in Aura's purple. Written here rather
+         than kept in a file, so that it is found wherever the app is served
+         from, and browsers do not go looking for /favicon.ico. -->
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23a277ff'/%3E%3Ctext x='16' y='22.5' text-anchor='middle' font-family='system-ui,-apple-system,sans-serif' font-size='16' font-weight='700' fill='%2315141b'%3EFe%3C/text%3E%3C/svg%3E"
+    />
+    <link data-trunk rel="css" href="style.css" />
+    <script>
+      // Shows the chosen colour theme before the app has loaded, so a reload
+      // does not flash the default one first. src/theme.rs keeps this copy of
+      // the theme's stylesheet variables up to date.
+      try {
+        var css = localStorage.getItem('ferrocode.theme.css');
+        if (css && /^--bg:#[0-9a-f]{6};/.test(css)) document.documentElement.style.cssText = css;
+      } catch (_) {
+        /* no storage: the stylesheet's own colours are used */
+      }
+    </script>
+    <!-- Icon font used by the workbench chrome. -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@vscode/codicons@0.0.36/dist/codicon.css" />
+    <!-- Styles of the terminal (xterm.js), which js/helper_bridge.js loads on demand. -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css" />
+    <!-- Monaco's module loader; the editor itself is loaded on demand by js/monaco_bridge.js. -->
+    <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js"></script>
+    <link data-trunk rel="rust" data-wasm-opt="z" />
+  </head>
+  <body></body>
+</html>

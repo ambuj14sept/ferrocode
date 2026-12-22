@@ -1,0 +1,14 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+[watch]
+# Only the browser app is rebuilt (and the page reloaded) on change. The
+# native helper and the end-to-end tests, which write screenshots and logs
+# while they run, are not part of it.
+# (These are globs: a folder and what is inside it are listed separately.)
+ignore = ["helper", "helper/**", "e2e", "e2e/**", "README.md"]
+
+[serve]
+address = "127.0.0.1"
+port = 8080
