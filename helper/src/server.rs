@@ -5,9 +5,9 @@
 //! build. Both need the pairing secret, and the WebSocket also refuses
 //! pages from other origins.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -19,7 +19,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use ferrocode_core::git::short;
-use ferrocode_core::protocol::{ClientMsg, Identity, ServerMsg, TreeFile, PROTOCOL_VERSION};
+use ferrocode_core::protocol::{
+    ClientMsg, Identity, ServerMsg, TermTarget, TreeFile, PROTOCOL_VERSION,
+};
+use ferrocode_core::search::{text_matches, TextMatch};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -36,8 +39,11 @@ use crate::Common;
 
 pub struct ServeOptions {
     pub port: u16,
-    /// Repositories are mounted at `<mount_root>/<repo>`.
+    /// Repositories are mounted at `<mount_root>/<owner>/<repo>`.
     pub mount_root: Option<PathBuf>,
+    /// How long a folder with no editor attached and no command running in
+    /// its shell is left mounted before it is unmounted.
+    pub idle_unmount: Duration,
     /// Where else the editor is served, as given to `--allow-origin`: the
     /// address of the page, for example `https://you.github.io/ferrocode/`.
     /// The editor served by `trunk serve` is always allowed.
@@ -62,6 +68,14 @@ const NOTICE_WAIT: Duration = Duration::from_millis(1500);
 /// printed more than is kept before the editor took it.
 const SKIPPED_OUTPUT: &[u8] = b"\x1b[0m\r\n\x1b[2m[... earlier output skipped ...]\x1b[0m\r\n";
 
+/// How often the idle check looks at a folder: every half minute is soon
+/// enough for something that waits minutes.
+const IDLE_CHECK: Duration = Duration::from_secs(30);
+/// How long a folder with no editor attached and no command running in its
+/// shell is left mounted before it is unmounted. (Shortened with
+/// `--idle-unmount-secs`, mainly for tests.)
+pub const IDLE_UNMOUNT: Duration = Duration::from_secs(10 * 60);
+
 /// The shell working in the folder. It belongs to the folder rather than to
 /// the editor that started it: editors come and go (reloading the page is
 /// enough) and attach to the shell that is running.
@@ -82,6 +96,92 @@ impl SharedTerm {
             terminal.kill();
         }
         self.output.end(None);
+    }
+}
+
+/// Owned by exactly one mounted repository. The number is unique across
+/// mounts, so selecting a stale number cannot attach to a different shell.
+struct Shells {
+    // A second browser joining a newly listed shell must wait until the
+    // PTY can actually receive input. Other mounts have their own lock.
+    opening: tokio::sync::Mutex<()>,
+    live: Mutex<BTreeMap<u64, Arc<SharedTerm>>>,
+    out: broadcast::Sender<ServerMsg>,
+}
+
+impl Shells {
+    fn new(out: broadcast::Sender<ServerMsg>) -> Arc<Self> {
+        Arc::new(Self {
+            opening: tokio::sync::Mutex::new(()),
+            live: Mutex::new(BTreeMap::new()),
+            out,
+        })
+    }
+
+    fn list(live: &BTreeMap<u64, Arc<SharedTerm>>) -> ServerMsg {
+        ServerMsg::Terminals {
+            shells: live
+                .values()
+                .filter(|t| !t.output.has_ended())
+                .map(|t| t.number)
+                .collect(),
+        }
+    }
+
+    fn snapshot(&self) -> ServerMsg {
+        Self::list(&self.live.lock().unwrap())
+    }
+
+    // Reserve before spawning. Simultaneous first opens share one PTY.
+    fn select(self: &Arc<Self>, target: TermTarget) -> Result<(Arc<SharedTerm>, bool), String> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let mut live = self.live.lock().unwrap();
+        let existing = match target {
+            TermTarget::First => live.values().find(|t| !t.output.has_ended()),
+            TermTarget::New => None,
+            TermTarget::Join(number) => {
+                let term = live
+                    .get(&number)
+                    .filter(|t| !t.output.has_ended())
+                    .ok_or("That terminal is no longer running in this repository.")?;
+                Some(term)
+            }
+        };
+        if let Some(term) = existing {
+            return Ok((Arc::clone(term), false));
+        }
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let term = Arc::new(SharedTerm {
+            number,
+            output: Output::new(KEPT_OUTPUT),
+            terminal: OnceLock::new(),
+        });
+        live.insert(number, Arc::clone(&term));
+        let _ = self.out.send(Self::list(&live));
+        let output = Arc::clone(&term.output);
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            output.wait_for_end().await;
+            if let Some(shells) = weak.upgrade() {
+                let mut live = shells.live.lock().unwrap();
+                if live.remove(&number).is_some() {
+                    let _ = shells.out.send(Self::list(&live));
+                }
+            }
+        });
+        Ok((term, true))
+    }
+
+    fn running_command(&self) -> Option<String> {
+        let terms: Vec<_> = self.live.lock().unwrap().values().cloned().collect();
+        terms.iter().find_map(|term| shell_command(term))
+    }
+
+    fn end_all(&self) {
+        let terms = std::mem::take(&mut *self.live.lock().unwrap());
+        for term in terms.into_values() {
+            term.end();
+        }
     }
 }
 
@@ -109,11 +209,29 @@ async fn forward(mut follower: Follower, id: u32, to: mpsc::Sender<ServerMsg>) {
 
 /// A terminal as one editor shows it.
 struct Showing {
+    id: u32,
     term: Arc<SharedTerm>,
     forwarder: Option<JoinHandle<()>>,
 }
 
 impl Showing {
+    fn follow(id: u32, term: Arc<SharedTerm>, to: mpsc::Sender<ServerMsg>) -> Self {
+        // Use the same ordered queue for acknowledgement, replay and exit.
+        // A short-lived shell can otherwise exit before the page joins it.
+        let shell = term.number;
+        let reader = term.output.follow();
+        let forwarder = tokio::spawn(async move {
+            if to.send(ServerMsg::TermAttached { id, shell }).await.is_ok() {
+                forward(reader, id, to).await;
+            }
+        });
+        Self {
+            id,
+            term,
+            forwarder: Some(forwarder),
+        }
+    }
+
     /// Lets what is on its way to the editor arrive: the forwarder stops by
     /// itself once it has passed on the shell's end.
     fn finish(mut self) {
@@ -222,13 +340,162 @@ fn allowed_pages(asked: &[String]) -> Result<Vec<Page>, String> {
 }
 
 /// A repository that is mounted, and what keeps it in step with editors.
+/// Several of them can be mounted at once, one folder and one shell each;
+/// one per repository, whatever branch.
 struct Session {
+    /// `owner/repo`: how editors and terminals name this repository.
+    key: String,
     workspace: Arc<Workspace>,
     syncer: Arc<Syncer>,
     tasks: Vec<JoinHandle<()>>,
     /// Whether this machine lets the helper, and so the commands in the
     /// terminal, read the folder: `None` until that has been found out.
     reading: watch::Sender<Option<Reading>>,
+    /// What concerns this repository, to every editor attached to it.
+    out: broadcast::Sender<ServerMsg>,
+    /// How many editors (browser tabs) are attached to this repository.
+    /// A folder nobody is looking at, with nothing running in its shell, is
+    /// unmounted after a while (see the reaper in `open_session`).
+    editors: AtomicUsize,
+    /// Shared across paired editors, independent of their selected views.
+    shells: Arc<Shells>,
+    /// The search under way in this folder, by the id the editor gave it.
+    /// A newer one (or a cancel, which stores 0) stops the old.
+    search: AtomicU64,
+}
+
+/// Searches a session's folder for the query, streaming what is found to
+/// every editor attached to it. A newer search (or a cancel) stops this
+/// one; the last message says the search is over.
+async fn run_search(
+    session: Arc<Session>,
+    id: u64,
+    query: String,
+    case_sensitive: bool,
+    whole_word: bool,
+) {
+    let folder = session.workspace.folder.clone();
+    let out = session.out.clone();
+    let (files, truncated) = search_folder(
+        &folder,
+        &query,
+        case_sensitive,
+        whole_word,
+        &mut |path, matches| {
+            if session.search.load(Ordering::Relaxed) != id {
+                return false;
+            }
+            let _ = out.send(ServerMsg::SearchResults {
+                id,
+                path,
+                matches,
+            });
+            true
+        },
+    );
+    if session.search.load(Ordering::Relaxed) == id {
+        let _ = out.send(ServerMsg::SearchDone {
+            id,
+            files,
+            truncated,
+        });
+        log::info!("the search of {query:?} looked at {files} file(s)");
+    }
+}
+
+/// How many matches one search stops at.
+const SEARCH_LIMIT: usize = 1000;
+/// Files bigger than this are not read.
+const SEARCH_MAX_FILE: u64 = 2 * 1024 * 1024;
+
+/// Walks the folder looking for the query, calling `on_file` with each
+/// file that has matches (its repository path and them); `on_file`
+/// returning false stops the walk. Returns how many files were looked at
+/// and whether the match limit cut the search short.
+pub(crate) fn search_folder(
+    folder: &std::path::Path,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    on_file: &mut dyn FnMut(String, Vec<TextMatch>) -> bool,
+) -> (usize, bool) {
+    let mut files = 0;
+    let mut found = 0;
+    walk(folder, &mut |path, bytes| {
+        files += 1;
+        if found >= SEARCH_LIMIT {
+            return false;
+        }
+        let Some(text) = decode(&bytes) else {
+            return true;
+        };
+        let matches = text_matches(&text, query, case_sensitive, whole_word);
+        if matches.is_empty() {
+            return true;
+        }
+        found += matches.len();
+        on_file(path, matches)
+    });
+    (files, found >= SEARCH_LIMIT)
+}
+
+/// Calls `on_file` with every regular file under `folder`, as a repository
+/// path and its bytes. `.git` is skipped, as are big files and anything
+/// that cannot be read.
+fn walk(folder: &std::path::Path, on_file: &mut dyn FnMut(String, Vec<u8>) -> bool) {
+    let mut stack = vec![(folder.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut names: Vec<_> = entries.flatten().collect();
+        names.sort_by_key(|entry| entry.file_name());
+        // Pushed in reverse so that popping takes them alphabetically.
+        for entry in names.into_iter().rev() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name == ".git" {
+                continue;
+            }
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push((entry.path(), path));
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > SEARCH_MAX_FILE {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            if !on_file(path, bytes) {
+                return;
+            }
+        }
+    }
+}
+
+/// A file's bytes as text, when they are text (and so worth searching).
+fn decode(bytes: &[u8]) -> Option<String> {
+    let head = &bytes[..bytes.len().min(8 * 1024)];
+    if head.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes.to_vec()).ok()
 }
 
 struct App {
@@ -237,28 +504,43 @@ struct App {
     secret: String,
     cache_dir: PathBuf,
     mount_root: PathBuf,
+    /// How long an idle folder stays mounted (see `reap_idle_folders`).
+    idle_unmount: Duration,
     common: Common,
     exe: PathBuf,
     bin_dir: PathBuf,
     socket_path: PathBuf,
     /// To every connected editor.
     out: broadcast::Sender<ServerMsg>,
-    session: RwLock<Option<Arc<Session>>>,
+    /// The repositories that are mounted, by `owner/repo`.
+    sessions: RwLock<HashMap<String, Arc<Session>>>,
     /// Held while a repository is being opened or closed.
     switching: tokio::sync::Mutex<()>,
     artifacts: ArtifactStore,
-    /// GitHub address and token from the last editor that sent one.
-    github: RwLock<Option<(String, String)>>,
-    /// The shell working in the folder, once an editor has asked for one.
-    terminal: Mutex<Option<Arc<SharedTerm>>>,
     /// The application this helper was started from, when there is one. On
     /// macOS its privacy settings decide what the terminal may read.
     started_from: Option<String>,
 }
 
 impl App {
-    fn session(&self) -> Option<Arc<Session>> {
-        self.session.read().unwrap().clone()
+    /// The session of one repository, by `owner/repo`.
+    fn session(&self, key: &str) -> Option<Arc<Session>> {
+        self.sessions.read().unwrap().get(key).cloned()
+    }
+
+    /// The only mounted repository, when there is exactly one: for
+    /// programs in a terminal that did not say which one they mean.
+    fn only_session(&self) -> Option<Arc<Session>> {
+        let sessions = self.sessions.read().unwrap();
+        (sessions.len() == 1)
+            .then(|| sessions.values().next().cloned())
+            .flatten()
+    }
+
+    /// The session a request from a terminal is about: the one its terminal
+    /// works on, or the only one there is.
+    fn session_for(&self, repo: Option<&str>) -> Option<Arc<Session>> {
+        repo.map_or_else(|| self.only_session(), |key| self.session(key))
     }
 }
 
@@ -357,15 +639,14 @@ pub async fn serve(options: ServeOptions, common: Common) -> Result<(), String> 
         artifacts: ArtifactStore::open(&cache_dir.join("artifacts"))?,
         cache_dir,
         mount_root,
+        idle_unmount: options.idle_unmount,
         common,
         exe,
         bin_dir,
         socket_path,
         out: out.clone(),
-        session: RwLock::new(None),
+        sessions: RwLock::new(HashMap::new()),
         switching: tokio::sync::Mutex::new(()),
-        github: RwLock::new(None),
-        terminal: Mutex::new(None),
         started_from: access::started_from(),
     });
 
@@ -449,7 +730,10 @@ pub async fn serve(options: ServeOptions, common: Common) -> Result<(), String> 
     };
 
     let _switching = app.switching.lock().await;
-    close_session(&app, "the helper is stopping", false).await;
+    let keys: Vec<String> = app.sessions.read().unwrap().keys().cloned().collect();
+    for key in keys {
+        close_session(&app, &key, "the helper is stopping", false).await;
+    }
     ipc_task.abort();
     let _ = std::fs::remove_file(&app.socket_path);
     log::info!("stopped");
@@ -459,11 +743,17 @@ pub async fn serve(options: ServeOptions, common: Common) -> Result<(), String> 
 // ---- requests from programs in the terminal -------------------------------------
 
 async fn handle_ipc(app: &Arc<App>, request: Request) -> IpcResponse {
+    // Which repository the asking terminal works on; one is mounted per
+    // repository, so this is how the request finds the right one.
+    let repo = match &request {
+        Request::Credential { repo, .. } => repo.clone(),
+        Request::Store { repo, .. } => repo.clone(),
+    };
+    let Some(session) = app.session_for(repo.as_deref()) else {
+        return IpcResponse::error("no repository is open");
+    };
     match request {
-        Request::Credential { protocol, host } => {
-            let Some(session) = app.session() else {
-                return IpcResponse::error("no repository is open");
-            };
+        Request::Credential { protocol, host, .. } => {
             let repo_url = &session.workspace.git_url;
             match session.workspace.token() {
                 Some(token) if token_is_for(repo_url, &protocol, &host) => {
@@ -495,10 +785,7 @@ async fn handle_ipc(app: &Arc<App>, request: Request) -> IpcResponse {
                 }
             }
         }
-        Request::Store { staged, name } => {
-            let Some(session) = app.session() else {
-                return IpcResponse::error("no repository is open");
-            };
+        Request::Store { staged, name, .. } => {
             let workspace = &session.workspace;
             let head = workspace.head();
             let origin = Origin {
@@ -509,8 +796,8 @@ async fn handle_ipc(app: &Arc<App>, request: Request) -> IpcResponse {
             };
             match app.artifacts.register(&staged, &name, origin) {
                 Ok(artifact) => {
-                    let _ = app.out.send(ServerMsg::Artifacts {
-                        items: app.artifacts.list(),
+                    let _ = session.out.send(ServerMsg::Artifacts {
+                        items: app.artifacts.list_for(&session.key),
                     });
                     IpcResponse::ok(format!(
                         "stored {} ({}, {} bytes) from commit {}{}; it is listed in the editor's Builds panel",
@@ -550,25 +837,20 @@ fn safe_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Unmounts the open repository, if any. The caller holds `switching`.
-async fn close_session(app: &Arc<App>, reason: &str, already_unmounted: bool) {
-    let Some(session) = app.session.write().unwrap().take() else {
+/// Unmounts the repository named by `key`, if it is mounted. The caller
+/// holds `switching`.
+async fn close_session(app: &Arc<App>, key: &str, reason: &str, already_unmounted: bool) {
+    let Some(session) = app.sessions.write().unwrap().remove(key) else {
         return;
     };
     for task in &session.tasks {
         task.abort();
     }
-    // The shell works in the folder, so it goes first.
-    if let Some(term) = app.terminal.lock().unwrap().take() {
-        if !term.output.has_ended() {
-            log::info!(
-                "shell {}: ending it along with the folder it works in",
-                term.number
-            );
-        }
-        term.end();
+    {
+        let _opening = session.shells.opening.lock().await;
+        session.shells.end_all();
     }
-    let _ = app.out.send(ServerMsg::Closed {
+    let _ = session.out.send(ServerMsg::Closed {
         reason: reason.to_string(),
     });
     // Give the shells a moment to go, or the folder is busy.
@@ -577,7 +859,86 @@ async fn close_session(app: &Arc<App>, reason: &str, already_unmounted: bool) {
     session.workspace.close(already_unmounted).await;
 }
 
-async fn open_session(app: &Arc<App>, request: OpenRequest) -> Result<Arc<Session>, String> {
+/// What opening a repository led to.
+enum OpenOutcome {
+    Session(Arc<Session>),
+    /// The repository is mounted on another branch; the editor is asked
+    /// whether to switch the folder, and re-sends its open with force.
+    BranchInUse { branch: String, folder: String },
+}
+
+/// The command running in a session's shell, if one is.
+fn session_command(session: &Session) -> Option<String> {
+    session.shells.running_command()
+}
+
+/// The command running in a folder's shell, if one is.
+fn shell_command(term: &SharedTerm) -> Option<String> {
+    term.terminal.get().and_then(|shell| shell.running_command())
+}
+
+/// Unmounts folders nobody is looking at: no editor attached to the
+/// repository, and no command running in its shell, for `idle`.
+/// (Spawned separately from the session's own tasks: closing the session
+/// aborts those, and this is the one doing the closing.)
+fn reap_idle_folders(app: Arc<App>, session: Arc<Session>, idle: Duration) {
+    tokio::spawn(async move {
+        let mut idle_since = None;
+        loop {
+            tokio::time::sleep(IDLE_CHECK.min(idle)).await;
+            // An editor may have re-attached, or the repository closed
+            // another way: nothing to watch any more.
+            let mounted = app
+                .session(&session.key)
+                .is_some_and(|current| Arc::ptr_eq(&current, &session));
+            if !mounted {
+                return;
+            }
+            let busy = session.editors.load(Ordering::SeqCst) > 0
+                || session_command(&session).is_some();
+            if busy {
+                idle_since = None;
+                continue;
+            }
+            let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= idle {
+                log::info!(
+                    "{} has had no editor and no running command for {} minute(s); unmounting it",
+                    session.key,
+                    idle.as_secs() / 60,
+                );
+                let _switching = app.switching.lock().await;
+                let still = app
+                    .session(&session.key)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &session));
+                if still
+                    && (session.editors.load(Ordering::SeqCst) > 0
+                        || session_command(&session).is_some())
+                {
+                    idle_since = None;
+                    continue;
+                }
+                if still {
+                    close_session(
+                        &app,
+                        &session.key,
+                        "idle: no editor and no running command",
+                        false,
+                    )
+                    .await;
+                }
+                return;
+            }
+        }
+    });
+}
+
+/// The caller holds the switch lock until the editor is counted on the mount.
+async fn open_session(
+    app: &Arc<App>,
+    request: OpenRequest,
+    force: bool,
+) -> Result<OpenOutcome, String> {
     if !safe_name(&request.owner) || !safe_name(&request.repo) {
         return Err("that is not a repository name".to_string());
     }
@@ -598,22 +959,20 @@ async fn open_session(app: &Arc<App>, request: OpenRequest) -> Result<Arc<Sessio
             request.git_url
         ));
     }
-    let _switching = app.switching.lock().await;
-    if let Some(token) = &request.github_token {
-        *app.github.write().unwrap() = Some((request.api_base.clone(), token.clone()));
-    }
 
-    if let Some(session) = app.session() {
+    let key = format!("{}/{}", request.owner, request.repo);
+    if let Some(session) = app.session(&key) {
         let workspace = &session.workspace;
-        let same_place = workspace.owner == request.owner
-            && workspace.repo == request.repo
-            && workspace.branch == request.branch;
+        if workspace.git_url != request.git_url || workspace.api_base != request.api_base {
+            return Err(format!(
+                "{key} is already mounted from a different Git remote. Close that mount first."
+            ));
+        }
+        let same_branch = workspace.branch == request.branch;
         let same_token = workspace.token() == request.github_token.as_deref();
-        if same_place && same_token {
+        if same_branch && same_token {
             log::info!(
-                "an editor attached to {}/{} on {}, which is already mounted",
-                request.owner,
-                request.repo,
+                "an editor attached to {key} on {}, which is already mounted",
                 request.branch
             );
             if let Some(identity) = &request.identity {
@@ -635,18 +994,31 @@ async fn open_session(app: &Arc<App>, request: OpenRequest) -> Result<Arc<Sessio
                     .move_to(&request.head_sha, Some(tree_items(request.tree)))
                     .await?;
             }
-            return Ok(session);
+            return Ok(OpenOutcome::Session(session));
         }
-        close_session(
-            app,
-            &if same_place {
-                "the GitHub token changed".to_string()
-            } else {
-                format!("an editor opened {}/{}", request.owner, request.repo)
-            },
-            false,
-        )
-        .await;
+        if same_branch && !same_token {
+            // A second browser must neither inherit different credentials
+            // nor silently kill another editor's shells by replacing them.
+            if session.editors.load(Ordering::SeqCst) > 0 || session_command(&session).is_some() {
+                return Err(format!("{key} is mounted with different GitHub credentials. Use the same credentials in both browsers or close the original mount first."));
+            }
+            close_session(app, &key, "the GitHub token changed", false).await;
+        } else if !force {
+            // The folder is this repository on another branch; whoever is
+            // looking at it is asked before it is switched.
+            return Ok(OpenOutcome::BranchInUse {
+                branch: workspace.branch.clone(),
+                folder: workspace.folder.display().to_string(),
+            });
+        } else {
+            close_session(
+                app,
+                &key,
+                &format!("an editor switched the folder to {}", request.branch),
+                false,
+            )
+            .await;
+        }
     }
 
     let (workspace, feeds) = Workspace::open(OpenParams {
@@ -659,7 +1031,8 @@ async fn open_session(app: &Arc<App>, request: OpenRequest) -> Result<Arc<Sessio
         head_sha: Some(request.head_sha),
         items: Some(tree_items(request.tree)),
         cache_dir: app.cache_dir.clone(),
-        folder: app.mount_root.join(&request.repo),
+        // One folder per repository, under its owner's name.
+        folder: app.mount_root.join(&request.owner).join(&request.repo),
         read_ahead: app.common.read_ahead(),
         attr_cache_secs: app.common.attr_cache_secs,
         prefetch: app.common.prefetch,
@@ -672,7 +1045,10 @@ async fn open_session(app: &Arc<App>, request: OpenRequest) -> Result<Arc<Sessio
     if let Err(error) = workspace.store.set_credential_helper(&app.exe).await {
         log::warn!("git in the folder will not be able to use the GitHub token: {error}");
     }
-    let syncer = Syncer::new(Arc::clone(&workspace), app.out.clone());
+    // What concerns this repository goes to the editors attached to it,
+    // and to nobody working on another one.
+    let (session_out, _) = broadcast::channel(1024);
+    let syncer = Syncer::new(Arc::clone(&workspace), session_out.clone());
     let Feeds {
         changes,
         mut mount_signals,
@@ -680,7 +1056,7 @@ async fn open_session(app: &Arc<App>, request: OpenRequest) -> Result<Arc<Sessio
 
     let mut tasks = vec![tokio::spawn(Arc::clone(&syncer).run(changes))];
     // Notice commits, pulls, pushes and branch switches made in the terminal.
-    let (watched, out) = (Arc::clone(&workspace), app.out.clone());
+    let (watched, out) = (Arc::clone(&workspace), session_out.clone());
     tasks.push(tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -696,29 +1072,39 @@ async fn open_session(app: &Arc<App>, request: OpenRequest) -> Result<Arc<Sessio
     // Notice the folder being unmounted behind our back.
     let watcher_app = Arc::clone(app);
     let watched = Arc::clone(&workspace);
+    let watched_key = key.clone();
     tokio::spawn(async move {
         Feeds::unmounted_outside(&mut mount_signals).await;
         let _switching = watcher_app.switching.lock().await;
-        let still_this_one = watcher_app
-            .session()
+        let still_mounted = watcher_app
+            .session(&watched_key)
             .is_some_and(|session| Arc::ptr_eq(&session.workspace, &watched));
-        if still_this_one {
+        if still_mounted {
             log::warn!(
                 "{} was unmounted from outside the helper",
                 watched.folder.display()
             );
-            close_session(&watcher_app, "the folder was unmounted", true).await;
+            close_session(&watcher_app, &watched_key, "the folder was unmounted", true).await;
         }
     });
 
     let session = Arc::new(Session {
+        key: key.clone(),
         workspace,
         syncer,
         tasks,
         reading: watch::channel(None).0,
+        shells: Shells::new(session_out.clone()),
+        out: session_out,
+        editors: AtomicUsize::new(0),
+        search: AtomicU64::new(0),
     });
-    *app.session.write().unwrap() = Some(Arc::clone(&session));
-    Ok(session)
+    app.sessions
+        .write()
+        .unwrap()
+        .insert(key, Arc::clone(&session));
+    reap_idle_folders(Arc::clone(app), Arc::clone(&session), app.idle_unmount);
+    Ok(OpenOutcome::Session(session))
 }
 
 // ---- HTTP -------------------------------------------------------------------------
@@ -829,16 +1215,43 @@ async fn ws_handler(
 
 // ---- one editor -------------------------------------------------------------------
 
+/// Passes what concerns one repository on to one editor, for as long as
+/// the editor is attached to it.
+async fn feed(
+    mut receiver: broadcast::Receiver<ServerMsg>,
+    to: mpsc::UnboundedSender<ServerMsg>,
+) {
+    loop {
+        match receiver.recv().await {
+            Ok(message) => {
+                if to.send(message).is_err() {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(missed)) => {
+                log::warn!(
+                    "an editor is not keeping up; {missed} message(s) to it were dropped"
+                );
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
 struct Connection {
     app: Arc<App>,
     /// To this editor only.
     direct: mpsc::UnboundedSender<ServerMsg>,
     /// For terminal output, which waits its turn here instead of piling up.
     term_out: mpsc::Sender<ServerMsg>,
-    /// The terminals this editor shows, by its own number for each.
-    showing: HashMap<u32, Showing>,
-    /// Whether this editor has opened the repository that is mounted.
-    attached: bool,
+    /// Only the selected shell is streamed. The others run in their folder.
+    showing: Option<Showing>,
+    /// The repository this editor works on. Others may be mounted for other
+    /// editors. (Holding the session itself keeps its count of editors
+    /// right: this editor is one of them until it lets go.)
+    attached: Option<Arc<Session>>,
+    /// Forwards what concerns the attached repository to this editor.
+    session_feed: Option<JoinHandle<()>>,
 }
 
 async fn connection(app: Arc<App>, socket: WebSocket) {
@@ -862,16 +1275,18 @@ async fn connection(app: Arc<App>, socket: WebSocket) {
         loop {
             let message = tokio::select! {
                 message = direct_rx.recv() => match message {
-                    Some(message) => message,
-                    None => break,
-                },
-                message = everyone.recv() => match message {
-                    Ok(message) => {
+                    Some(message) => {
+                        // The attached repository's messages arrive this way;
+                        // its folder going away ends the terminal with it.
                         if matches!(message, ServerMsg::Closed { .. }) {
                             let _ = closed_tx.send(());
                         }
                         message
                     }
+                    None => break,
+                },
+                message = everyone.recv() => match message {
+                    Ok(message) => message,
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
                         log::warn!("editor {number} is not keeping up; {missed} message(s) to it were dropped");
                         continue;
@@ -896,8 +1311,9 @@ async fn connection(app: Arc<App>, socket: WebSocket) {
         app,
         direct,
         term_out,
-        showing: HashMap::new(),
-        attached: false,
+        showing: None,
+        attached: None,
+        session_feed: None,
     };
     loop {
         tokio::select! {
@@ -913,25 +1329,21 @@ async fn connection(app: Arc<App>, socket: WebSocket) {
                 Some(Ok(_)) => {}
             },
             Some(()) = closed_rx.recv() => {
-                // The folder went away, and with it the shell that was in it.
-                connection.attached = false;
-                for (_, showing) in connection.showing.drain() {
-                    showing.finish();
+                // A queued close from a previous mount cannot detach a new one.
+                if connection.attached_session().is_none() {
+                    if let Some(showing) = connection.showing.take() {
+                        showing.finish();
+                    }
+                    connection.detach();
                 }
             }
         }
     }
-    log::info!(
-        "editor {number} disconnected{}",
-        match connection.app.terminal.lock().unwrap().as_ref() {
-            Some(term) if !term.output.has_ended() =>
-                "; the terminal keeps running for when it comes back",
-            _ => "",
-        }
-    );
-    if let Some(session) = connection.app.session() {
+    log::info!("editor {number} disconnected");
+    if let Some(session) = connection.attached_session() {
         session.syncer.save();
     }
+    connection.detach();
     drop(connection);
     writer.abort();
 }
@@ -944,45 +1356,165 @@ impl Connection {
         });
     }
 
+    /// The repository this editor works on, if it is still the one mounted.
+    fn attached_session(&self) -> Option<Arc<Session>> {
+        let held = self.attached.as_ref()?;
+        let mounted = self.app.session(&held.key)?;
+        // It may have been closed, and another session mounted for the same
+        // repository; this editor works on the one it attached to.
+        (Arc::ptr_eq(&mounted, held)).then(|| mounted)
+    }
+
+    /// Follows `session`: what concerns its repository reaches this editor,
+    /// and nobody else's does.
+    fn attach(&mut self, session: &Arc<Session>) {
+        // A refreshed identity on the same mount must not lose its streams.
+        if self
+            .attached
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, session))
+        {
+            return;
+        }
+        self.detach();
+        session.editors.fetch_add(1, Ordering::SeqCst);
+        self.attached = Some(Arc::clone(session));
+        // What this repository has built reaches this editor as it arrives —
+        // and only what this repository built.
+        let _ = self.direct.send(ServerMsg::Artifacts {
+            items: self.app.artifacts.list_for(&session.key),
+        });
+        let receiver = session.out.subscribe();
+        let _ = self.direct.send(session.shells.snapshot());
+        let direct = self.direct.clone();
+        self.session_feed = Some(tokio::spawn(feed(receiver, direct)));
+    }
+
+    /// Stops following the repository this editor was attached to (which
+    /// stays mounted for whoever else works on it).
+    fn detach(&mut self) {
+        // Cancel the output followers and invalidate every old input/resize/
+        // close handle. The PTYs stay with their original repository.
+        self.showing = None;
+        if let Some(feed) = self.session_feed.take() {
+            feed.abort();
+        }
+        if let Some(session) = self.attached.take() {
+            session.editors.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     /// The mounted repository, if this editor is the one working on it.
     fn session(&self, what: &str) -> Option<Arc<Session>> {
-        let session = self.attached.then(|| self.app.session()).flatten();
+        let session = self.attached_session();
         if session.is_none() {
             self.fail(what, "no repository is open in the helper");
         }
         session
     }
 
-    /// The shell behind this editor's terminal `id`.
-    fn shell(&self, id: u32) -> Option<&Terminal> {
-        self.showing.get(&id)?.term.terminal.get()
-    }
-
-    /// Shows the folder's terminal to this editor as its terminal `id`:
-    /// the shell that is running (with its recent output), or a new one.
-    async fn open_terminal(&mut self, id: u32, cols: u16, rows: u16) {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let Some(session) = self.session("opening a terminal") else {
+    /// Deletes a stored build — but only one of the repository this editor
+    /// has open; another repository's builds are not this editor's to
+    /// delete (they are not even listed for them).
+    async fn delete_artifact(&mut self, id: String) {
+        let Some(session) = self.session("deleting a build") else {
             return;
         };
-        if self.showing.contains_key(&id) {
+        let theirs = self
+            .app
+            .artifacts
+            .find(&id)
+            .is_some_and(|(artifact, _)| artifact.repo == session.key);
+        if !theirs {
+            self.fail("deleting the build", "no such build");
+        } else if let Err(error) = self.app.artifacts.delete(&id) {
+            self.fail("deleting the build", error);
+        } else {
+            let _ = session.out.send(ServerMsg::Artifacts {
+                items: self.app.artifacts.list_for(&session.key),
+            });
+        }
+    }
+
+    /// Publishes a stored build to a GitHub release of the repository it
+    /// was built from — again, only if that is the repository this editor
+    /// has open.
+    async fn publish_artifact(&mut self, id: String) {
+        let Some(session) = self.session("publishing a build") else {
+            return;
+        };
+        let Some((artifact, path)) = self.app.artifacts.find(&id) else {
+            self.fail("publishing the build", "no such build");
+            return;
+        };
+        if artifact.repo != session.key {
+            self.fail("publishing the build", "no such build");
             return;
         }
-        // Found or announced in one step, so that two editors asking at the
-        // same moment share one shell.
-        let (term, starting) = {
-            let mut current = self.app.terminal.lock().unwrap();
-            match current.as_ref().filter(|term| !term.output.has_ended()) {
-                Some(term) => (Arc::clone(term), false),
-                None => {
-                    let term = Arc::new(SharedTerm {
-                        number: NEXT.fetch_add(1, Ordering::Relaxed),
-                        output: Output::new(KEPT_OUTPUT),
-                        terminal: OnceLock::new(),
+        // Another browser may have opened a different repository since
+        // this one. Only use the credentials of this mount.
+        let Some(token) = session.workspace.token().map(str::to_owned) else {
+            self.fail(
+                "publishing the build",
+                "the editor has not given a GitHub token",
+            );
+            return;
+        };
+        let (app, direct, session) = (Arc::clone(&self.app), self.direct.clone(), session);
+        tokio::spawn(async move {
+            match artifacts::publish(&session.workspace.api_base, &token, &artifact, &path).await {
+                Ok(url) => {
+                    app.artifacts.set_published(&artifact.id, &url);
+                    let _ = session.out.send(ServerMsg::ArtifactPublished {
+                        id: artifact.id.clone(),
+                        url,
                     });
-                    *current = Some(Arc::clone(&term));
-                    (term, true)
+                    let _ = session.out.send(ServerMsg::Artifacts {
+                        items: app.artifacts.list_for(&session.key),
+                    });
                 }
+                Err(error) => {
+                    log::error!("could not publish {}: {error}", artifact.name);
+                    let _ = direct.send(ServerMsg::Failed {
+                        what: format!("publishing {}", artifact.name),
+                        error,
+                    });
+                }
+            }
+        });
+    }
+
+    /// The shell behind this editor's terminal `id`.
+    fn shell(&self, id: u32) -> Option<&Terminal> {
+        let view = self.showing.as_ref()?;
+        if view.id != id || view.term.output.has_ended() {
+            return None;
+        }
+        view.term.terminal.get()
+    }
+
+    /// Switch only this editor's view. Other editors keep their selections.
+    async fn open_terminal(&mut self, id: u32, target: TermTarget, cols: u16, rows: u16) {
+        if self.showing.as_ref().is_some_and(|view| view.id == id) {
+            return;
+        }
+        self.showing = None;
+        let Some(session) = self.session("opening a terminal") else {
+            let _ = self.direct.send(ServerMsg::TermExit { id, code: None });
+            return;
+        };
+        let _opening = session.shells.opening.lock().await;
+        if self.attached_session().is_none() {
+            let _ = self.direct.send(ServerMsg::TermExit { id, code: None });
+            return;
+        }
+        let (term, starting) = match session.shells.select(target) {
+            Ok(selected) => selected,
+            Err(error) => {
+                self.fail("joining a terminal", error);
+                let _ = self.direct.send(session.shells.snapshot());
+                let _ = self.direct.send(ServerMsg::TermExit { id, code: None });
+                return;
             }
         };
         if starting {
@@ -990,6 +1522,8 @@ impl Connection {
                 log::error!("shell {}: {error}", term.number);
                 self.fail("opening a terminal", error);
                 term.end();
+                let _ = self.direct.send(ServerMsg::TermExit { id, code: None });
+                return;
             }
         } else {
             log::info!(
@@ -1003,14 +1537,7 @@ impl Connection {
                 terminal.resize(cols, rows);
             }
         }
-        let forwarder = tokio::spawn(forward(term.output.follow(), id, self.term_out.clone()));
-        self.showing.insert(
-            id,
-            Showing {
-                term,
-                forwarder: Some(forwarder),
-            },
-        );
+        self.showing = Some(Showing::follow(id, term, self.term_out.clone()));
     }
 
     async fn start_shell(
@@ -1093,16 +1620,7 @@ impl Connection {
                 }
                 Ok(())
             }
-            Err(error) => {
-                let mut current = app.terminal.lock().unwrap();
-                if current
-                    .as_ref()
-                    .is_some_and(|current| current.number == term.number)
-                {
-                    *current = None;
-                }
-                Err(error)
-            }
+            Err(error) => Err(error),
         }
     }
 
@@ -1133,7 +1651,7 @@ impl Connection {
             }
             .unwrap_or_else(|_| Reading::Failed("the check did not finish".to_string()));
             let still_open = app
-                .session()
+                .session(&session.key)
                 .is_some_and(|current| Arc::ptr_eq(&current, &session));
             if !still_open {
                 return;
@@ -1191,6 +1709,35 @@ impl Connection {
 
     async fn handle(&mut self, message: ClientMsg) {
         match message {
+            ClientMsg::Search {
+                id,
+                query,
+                case_sensitive,
+                whole_word,
+            } => {
+                let Some(session) = self.session("searching the folder") else {
+                    return;
+                };
+                let (owner, repo) = (
+                    session.workspace.owner.clone(),
+                    session.workspace.repo.clone(),
+                );
+                log::info!(
+                    "searching {owner}/{repo}'s folder for {query:?} \
+                     (case {}, whole word {})",
+                    if case_sensitive { "sensitive" } else { "insensitive" },
+                    if whole_word { "yes" } else { "no" }
+                );
+                session.search.store(id, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    run_search(session, id, query, case_sensitive, whole_word).await;
+                });
+            }
+            ClientMsg::SearchCancel {} => {
+                if let Some(session) = self.session("stopping a search") {
+                    session.search.store(0, Ordering::Relaxed);
+                }
+            }
             ClientMsg::Ping => {
                 let _ = self.direct.send(ServerMsg::Pong);
             }
@@ -1205,17 +1752,20 @@ impl Connection {
                 identity,
                 tree,
                 changes,
+                force,
             } => {
                 log::info!(
-                    "an editor asked for {owner}/{repo} on {branch} at {} ({} files, {} uncommitted change(s), {})",
+                    "an editor asked for {owner}/{repo} on {branch} at {} ({} files, {} uncommitted change(s), {}{})",
                     short(&head_sha),
                     tree.len(),
                     changes.len(),
                     match &github_token {
                         Some(token) => format!("with a token of {} characters", token.len()),
                         None => "without a token".to_string(),
-                    }
+                    },
+                    if force { ", switching whatever branch is mounted" } else { "" }
                 );
+                let (reply_to, reply_repo) = (owner.clone(), repo.clone());
                 let request = OpenRequest {
                     owner,
                     repo,
@@ -1227,9 +1777,24 @@ impl Connection {
                     identity,
                     tree,
                 };
-                match open_session(&self.app, request).await {
-                    Ok(session) => {
-                        self.attached = true;
+                let app = Arc::clone(&self.app);
+                let switching = app.switching.lock().await;
+                if self.attached_session().is_some_and(|s| {
+                    s.workspace.owner == request.owner
+                        && s.workspace.repo == request.repo
+                        && s.workspace.token() != request.github_token.as_deref()
+                }) {
+                    // This editor can replace its own credentials. Detach
+                    // before checking for other editors using the old ones.
+                    self.detach();
+                    let _ = self.direct.send(ServerMsg::Closed {
+                        reason: "GitHub credentials changed".into(),
+                    });
+                }
+                match open_session(&app, request, force).await {
+                    Ok(OpenOutcome::Session(session)) => {
+                        self.attach(&session);
+                        drop(switching);
                         let workspace = &session.workspace;
                         let head = workspace.head();
                         let _ = self.direct.send(ServerMsg::Opened {
@@ -1252,16 +1817,62 @@ impl Connection {
                             done.conflicts
                         );
                     }
+                    Ok(OpenOutcome::BranchInUse { branch, folder }) => {
+                        // The folder is this repository on another branch;
+                        // whoever is looking at it is asked before it moves.
+                        log::info!(
+                            "{reply_to}/{reply_repo} is mounted on {branch} in {folder}; \
+                             asking the editor whether to switch it"
+                        );
+                        self.detach();
+                        let _ = self.direct.send(ServerMsg::BranchInUse {
+                            owner: reply_to,
+                            repo: reply_repo,
+                            branch,
+                            folder,
+                        });
+                    }
                     Err(error) => {
                         log::error!("could not open the repository: {error}");
+                        self.detach();
                         self.fail("opening the repository", error);
                     }
                 }
             }
-            ClientMsg::Close => {
-                if self.attached {
-                    let _switching = self.app.switching.lock().await;
-                    close_session(&self.app, "closed from the editor", false).await;
+            ClientMsg::Close { force } => {
+                let app = Arc::clone(&self.app);
+                let _switching = app.switching.lock().await;
+                if let Some(session) = self.attached_session() {
+                    // Closing this page must not unmount another browser's folder.
+                    if session.editors.load(Ordering::SeqCst) > 1 {
+                        self.detach();
+                        let _ = self.direct.send(ServerMsg::Closed {
+                            reason: "detached from a shared folder".into(),
+                        });
+                        return;
+                    }
+                    // A command running in the folder's shell is only ended
+                    // when whoever is looking says to.
+                    if !force {
+                        if let Some(command) = session_command(&session) {
+                            let (owner, repo) = (
+                                session.workspace.owner.clone(),
+                                session.workspace.repo.clone(),
+                            );
+                            log::info!(
+                                "\"{command}\" is running in {owner}/{repo}'s shell; \
+                                 asking the editor whether to end it"
+                            );
+                            let _ = self.direct.send(ServerMsg::FolderBusy {
+                                owner,
+                                repo,
+                                command,
+                            });
+                            return;
+                        }
+                    }
+                    let key = session.key.clone();
+                    close_session(&self.app, &key, "closed from the editor", false).await;
                 }
             }
             ClientMsg::Edit { path, content } => {
@@ -1324,7 +1935,12 @@ impl Connection {
                     self.fail("moving the folder to the new commit", error);
                 }
             }
-            ClientMsg::TermOpen { id, cols, rows } => self.open_terminal(id, cols, rows).await,
+            ClientMsg::TermOpen {
+                id,
+                target,
+                cols,
+                rows,
+            } => self.open_terminal(id, target, cols, rows).await,
             ClientMsg::TermInput { id, data } => {
                 if let Some(shell) = self.shell(id) {
                     shell.input(data.as_bytes());
@@ -1335,73 +1951,39 @@ impl Connection {
                     shell.resize(cols, rows);
                 }
             }
-            ClientMsg::TermClose { id } => {
-                if let Some(showing) = self.showing.remove(&id) {
-                    let term = &showing.term;
-                    {
-                        // Unless another shell has taken its place already.
-                        let mut current = self.app.terminal.lock().unwrap();
-                        if current
-                            .as_ref()
-                            .is_some_and(|current| current.number == term.number)
-                        {
-                            *current = None;
-                        }
+            ClientMsg::TermClose { id, force } => {
+                // A command running in the shell is only ended when whoever
+                // is looking says to; the editor asks and closes again.
+                if !force {
+                    let busy = self.shell(id).and_then(Terminal::running_command);
+                    if let Some(command) = busy {
+                        log::info!(
+                            "\"{command}\" is running in terminal {id}; \
+                             asking the editor whether to end it"
+                        );
+                        let _ = self.direct.send(ServerMsg::TermBusy { id, command });
+                        return;
                     }
-                    if !term.output.has_ended() {
-                        log::info!("shell {}: closed from the editor", term.number);
-                    }
-                    term.end();
+                }
+                if let Some(showing) = self.showing.take_if(|s| s.id == id) {
+                    // Deliver TermExit even to the requester. Until then the
+                    // page keeps its view, including on a cancelled busy prompt.
+                    showing.term.end();
+                    showing.finish();
                 }
             }
             ClientMsg::ArtifactsList => {
-                let _ = self.direct.send(ServerMsg::Artifacts {
-                    items: self.app.artifacts.list(),
-                });
+                // Each editor is told about the builds of the repository it
+                // has open — and about nothing else. With no repository
+                // open (the ask at pairing time) there is nothing yet.
+                let items = self
+                    .attached_session()
+                    .map(|session| self.app.artifacts.list_for(&session.key))
+                    .unwrap_or_default();
+                let _ = self.direct.send(ServerMsg::Artifacts { items });
             }
-            ClientMsg::ArtifactDelete { id } => match self.app.artifacts.delete(&id) {
-                Ok(()) => {
-                    let _ = self.app.out.send(ServerMsg::Artifacts {
-                        items: self.app.artifacts.list(),
-                    });
-                }
-                Err(error) => self.fail("deleting the build", error),
-            },
-            ClientMsg::ArtifactPublish { id } => {
-                let Some((artifact, path)) = self.app.artifacts.find(&id) else {
-                    self.fail("publishing the build", "no such build");
-                    return;
-                };
-                let Some((api_base, token)) = self.app.github.read().unwrap().clone() else {
-                    self.fail(
-                        "publishing the build",
-                        "the editor has not given a GitHub token",
-                    );
-                    return;
-                };
-                let (app, direct) = (Arc::clone(&self.app), self.direct.clone());
-                tokio::spawn(async move {
-                    match artifacts::publish(&api_base, &token, &artifact, &path).await {
-                        Ok(url) => {
-                            app.artifacts.set_published(&artifact.id, &url);
-                            let _ = app.out.send(ServerMsg::ArtifactPublished {
-                                id: artifact.id.clone(),
-                                url,
-                            });
-                            let _ = app.out.send(ServerMsg::Artifacts {
-                                items: app.artifacts.list(),
-                            });
-                        }
-                        Err(error) => {
-                            log::error!("could not publish {}: {error}", artifact.name);
-                            let _ = direct.send(ServerMsg::Failed {
-                                what: format!("publishing {}", artifact.name),
-                                error,
-                            });
-                        }
-                    }
-                });
-            }
+            ClientMsg::ArtifactDelete { id } => self.delete_artifact(id).await,
+            ClientMsg::ArtifactPublish { id } => self.publish_artifact(id).await,
         }
     }
 }
@@ -1422,6 +2004,196 @@ fn pairing_addresses(pages: &[Page], port: u16, secret: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_live_list_is_shared_but_only_within_a_mount() {
+        let (out, mut first) = broadcast::channel(16);
+        let mut second = out.subscribe();
+        let shells = Shells::new(out);
+        let other = Shells::new(broadcast::channel(16).0);
+        let (a, started) = shells.select(TermTarget::First).unwrap();
+        assert!(started);
+        let (joined, started) = shells.select(TermTarget::First).unwrap();
+        assert!(!started && Arc::ptr_eq(&a, &joined));
+        let (b, started) = shells.select(TermTarget::New).unwrap();
+        assert!(started && b.number != a.number);
+        assert!(other.select(TermTarget::Join(a.number)).is_err());
+        assert_eq!(other.snapshot(), ServerMsg::Terminals { shells: vec![] });
+        for rx in [&mut first, &mut second] {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                ServerMsg::Terminals {
+                    shells: vec![a.number]
+                }
+            );
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                ServerMsg::Terminals {
+                    shells: vec![a.number, b.number]
+                }
+            );
+        }
+        // An unselected shell exits naturally, without a front-end follower.
+        b.output.end(Some(0));
+        assert!(shells.select(TermTarget::Join(b.number)).is_err());
+        for rx in [&mut first, &mut second] {
+            let update = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                update,
+                ServerMsg::Terminals {
+                    shells: vec![a.number]
+                }
+            );
+        }
+        shells.end_all();
+        assert!(a.output.has_ended());
+    }
+
+    #[tokio::test]
+    async fn switching_streams_keeps_the_other_browser_attached_and_kill_reaches_both() {
+        let (tx, mut page) = mpsc::channel(8);
+        let (tx2, mut other) = mpsc::channel(8);
+        let first = Shells::new(broadcast::channel(16).0);
+        let second = Shells::new(broadcast::channel(16).0);
+        let (a, _) = first.select(TermTarget::First).unwrap();
+        let (b, _) = second.select(TermTarget::First).unwrap();
+        let output = |id, bytes: &[u8]| ServerMsg::TermOutput {
+            id,
+            data: base64(bytes),
+        };
+        async fn read(rx: &mut mpsc::Receiver<ServerMsg>) -> ServerMsg {
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        let original = Showing::follow(1, a.clone(), tx.clone());
+        let joined = Showing::follow(1, a.clone(), tx2);
+        a.output.push(b"original");
+        let attached = |id, shell| ServerMsg::TermAttached { id, shell };
+        assert_eq!(read(&mut page).await, attached(1, a.number));
+        assert_eq!(read(&mut other).await, attached(1, a.number));
+        assert_eq!(read(&mut page).await, output(1, b"original"));
+        assert_eq!(read(&mut other).await, output(1, b"original"));
+
+        drop(original);
+        let switched = Showing::follow(2, b.clone(), tx.clone());
+        a.output.push(b" still here");
+        b.output.push(b"new folder");
+        assert_eq!(read(&mut page).await, attached(2, b.number));
+        assert_eq!(read(&mut other).await, output(1, b" still here"));
+        assert_eq!(read(&mut page).await, output(2, b"new folder"));
+
+        drop(switched);
+        let returned = Showing::follow(3, a.clone(), tx);
+        assert_eq!(read(&mut page).await, attached(3, a.number));
+        assert_eq!(read(&mut page).await, output(3, b"original still here"));
+        returned.term.end();
+        returned.finish();
+        assert_eq!(
+            read(&mut page).await,
+            ServerMsg::TermExit { id: 3, code: None }
+        );
+        assert_eq!(
+            read(&mut other).await,
+            ServerMsg::TermExit { id: 1, code: None }
+        );
+        assert!(joined.term.output.has_ended());
+        assert!(!b.output.has_ended());
+        second.end_all();
+    }
+
+    #[tokio::test]
+    async fn real_shells_keep_their_cwd_and_variables_across_view_switches() {
+        use std::path::Path;
+        fn start(shells: &Arc<Shells>, dir: &Path) -> Arc<SharedTerm> {
+            std::fs::create_dir_all(dir).unwrap();
+            let (term, _) = shells.select(TermTarget::New).unwrap();
+            let shell = Terminal::spawn(
+                term.number,
+                dir,
+                &[],
+                &[],
+                100,
+                30,
+                Arc::clone(&term.output),
+            )
+            .unwrap();
+            assert!(term.terminal.set(shell).is_ok());
+            term
+        }
+        async fn expect(reader: &mut Follower, marker: &str) {
+            let mut screen = String::new();
+            let received = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let step = reader.next().await;
+                    screen.push_str(&String::from_utf8_lossy(&step.bytes));
+                    if screen.contains(marker) {
+                        return true;
+                    }
+                    if step.ended.is_some() {
+                        return false;
+                    }
+                }
+            })
+            .await;
+            assert!(
+                matches!(received, Ok(true)),
+                "missing {marker} in {screen:?}"
+            );
+        }
+        let root = std::env::temp_dir().join(format!(
+            "ferrocode-shells-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let orbity = Shells::new(broadcast::channel(16).0);
+        let split = Shells::new(broadcast::channel(16).0);
+        let a = start(&orbity, &root.join("orbity"));
+        let b = start(&orbity, &root.join("orbity"));
+        let mut viewer = a.output.follow();
+        a.terminal
+            .get()
+            .unwrap()
+            .input(b"WHERE=first; echo result-$WHERE-${PWD##*/}\n");
+        expect(&mut viewer, "result-first-orbity").await;
+        drop(viewer);
+        let mut b_reader = b.output.follow();
+        b.terminal
+            .get()
+            .unwrap()
+            .input(b"echo result-${WHERE:-fresh}-${PWD##*/}\n");
+        expect(&mut b_reader, "result-fresh-orbity").await;
+        let c = start(&split, &root.join("splitproxy"));
+        let mut split_reader = c.output.follow();
+        c.terminal
+            .get()
+            .unwrap()
+            .input(b"echo result-${WHERE:-fresh}-${PWD##*/}\n");
+        expect(&mut split_reader, "result-fresh-splitproxy").await;
+        let (rejoined, fresh) = orbity.select(TermTarget::Join(a.number)).unwrap();
+        assert!(!fresh);
+        let mut second_browser = rejoined.output.follow();
+        expect(&mut second_browser, "result-first-orbity").await;
+        b.end();
+        rejoined
+            .terminal
+            .get()
+            .unwrap()
+            .input(b"echo again-$WHERE-${PWD##*/}\n");
+        expect(&mut second_browser, "again-first-orbity").await;
+        assert!(!c.output.has_ended());
+        orbity.end_all();
+        split.end_all();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn page(text: &str) -> Page {
         parse_page(text).unwrap_or_else(|error| panic!("{error}"))

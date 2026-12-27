@@ -15,14 +15,30 @@ use tokio::net::UnixListener;
 pub const SOCKET_ENV: &str = "FERROCODE_SOCK";
 /// Environment variable naming the directory `ferro store` copies files into.
 pub const STAGING_ENV: &str = "FERROCODE_STAGING";
+/// Environment variable naming the repository the terminal works on, as
+/// `owner/repo` — with several repositories mounted at once, it says which
+/// one a request is about.
+pub const REPO_ENV: &str = "FERROCODE_REPO";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     /// Git wants credentials to talk to `protocol://host`.
-    Credential { protocol: String, host: String },
+    Credential {
+        protocol: String,
+        host: String,
+        /// The repository the asking terminal works on, `owner/repo`.
+        #[serde(default)]
+        repo: Option<String>,
+    },
     /// A file has been copied to `staged`; keep it as an artifact.
-    Store { staged: PathBuf, name: String },
+    Store {
+        staged: PathBuf,
+        name: String,
+        /// The repository the asking terminal works on, `owner/repo`.
+        #[serde(default)]
+        repo: Option<String>,
+    },
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -98,13 +114,28 @@ where
     }
 }
 
-/// Sends one request to the helper named by `FERROCODE_SOCK`.
+/// Sends one request to the helper named by `FERROCODE_SOCK`, saying which
+/// repository the asking terminal works on.
 pub fn ask(request: &Request) -> Result<Response, String> {
     let path = std::env::var_os(SOCKET_ENV)
         .ok_or_else(|| "this only works inside a ferrocode terminal".to_string())?;
     let mut stream = std::os::unix::net::UnixStream::connect(&path)
         .map_err(|e| format!("could not reach the ferrocode helper: {e}"))?;
-    let mut json = serde_json::to_string(request).map_err(|e| e.to_string())?;
+    // The terminal's environment says which repository this is about; with
+    // several mounted, that is how the request finds the right one.
+    let request = match request {
+        Request::Credential { protocol, host, .. } => Request::Credential {
+            protocol: protocol.clone(),
+            host: host.clone(),
+            repo: std::env::var(REPO_ENV).ok(),
+        },
+        Request::Store { staged, name, .. } => Request::Store {
+            staged: staged.clone(),
+            name: name.clone(),
+            repo: std::env::var(REPO_ENV).ok(),
+        },
+    };
+    let mut json = serde_json::to_string(&request).map_err(|e| e.to_string())?;
     json.push('\n');
     stream
         .write_all(json.as_bytes())
@@ -134,7 +165,11 @@ pub fn credential_command(operation: &str) -> i32 {
             host = value.to_string();
         }
     }
-    match ask(&Request::Credential { protocol, host }) {
+    match ask(&Request::Credential {
+        protocol,
+        host,
+        repo: None,
+    }) {
         Ok(Response {
             ok: true,
             username: Some(username),
@@ -195,6 +230,7 @@ pub fn store_command(args: &[String]) -> i32 {
         let response = ask(&Request::Store {
             staged: staged.clone(),
             name,
+            repo: None,
         })?;
         if response.ok {
             Ok(response.message)

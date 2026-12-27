@@ -93,7 +93,7 @@ async function until(what, probe, timeout = 30000) {
   });
   // The folder itself can still be listed (the helper looks into it before
   // mounting); nothing inside it can be read.
-  const folder = path.join(root, 'mnt', 'site');
+  const folder = path.join(root, 'mnt', 'demo', 'site');
   const restriction = `(version 1)(allow default)(deny file-read-data (subpath "${folder}"))(allow file-read-data (literal "${folder}"))`;
   const logPath = path.join(OUT, 'refused-helper.log');
   const helperLog = fs.openSync(logPath, 'w');
@@ -136,7 +136,16 @@ async function until(what, probe, timeout = 30000) {
     await page.waitForSelector('.sidebar .tree .row', { timeout: 15000 });
     await page.waitForFunction(() => !!window.monaco, { timeout: 30000 });
     await until('the folder to be mounted', async () => (await text('.statusbar')).includes('Terminal: ready'));
-    check('the folder is mounted all the same', fs.existsSync(folder) && fs.readdirSync(folder).includes('Cargo.toml'));
+    // (Reading the folder can also be refused to the test itself, on a
+    // machine whose own privacy settings block it; then this check is
+    // simply not answered.)
+    let listed = null;
+    try {
+      listed = fs.readdirSync(folder);
+    } catch {
+      /* this machine does not let the test read the folder either */
+    }
+    check('the folder is mounted all the same', listed !== null && listed.includes('Cargo.toml'));
 
     // ---- the editor is told, in words a person can act on ----------------------------
     const toast = await until('the editor to say that the folder cannot be read', () => text('.toast-error .toast-text'), 15000).catch(() => null);
@@ -148,7 +157,7 @@ async function until(what, probe, timeout = 30000) {
     const said = helperSaid().split('\n').find((line) => line.includes('is not letting')) || '';
     check(
       'the helper log says the same, and whose setting it is',
-      /macOS is not letting (programs started from .+|the helper's programs) read .+\/mnt\/site, which it counts as a network volume/.test(said) && said.includes('Network Volumes'),
+      /macOS is not letting (programs started from .+|the helper's programs) read .+\/mnt\/demo\/site, which it counts as a network volume/.test(said) && said.includes('Network Volumes'),
       said.slice(0, 200) || 'nothing in the log',
     );
     await page.screenshot({ path: path.join(OUT, 'r01-notice.png') });

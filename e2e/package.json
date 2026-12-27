@@ -4,9 +4,13 @@
   "description": "End-to-end tests for ferrocode: against a mock GitHub API, and with the native helper",
   "scripts": {
     "test": "node run.js",
+    "test:address": "node address.js",
+    "test:recents": "node recents.js",
+    "test:tabs": "node tabs.js",
     "test:terminal": "node terminal.js",
     "test:refused": "node refused.js",
     "test:themes": "node themes.js",
+    "test:search": "node search.js",
     "smoke": "node smoke_github.js"
   },
   "dependencies": {

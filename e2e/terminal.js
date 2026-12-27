@@ -111,6 +111,12 @@ async function until(what, probe, timeout = 30000) {
   const page = await browser.newPage();
   page.on('console', (msg) => consoleLines.push(`[${msg.type()}] ${msg.text()}`));
   page.on('pageerror', (err) => consoleLines.push(`[pageerror] ${err.message}`));
+  let cancelNextClose = false;
+  page.on('dialog', (dialog) => {
+    if (!cancelNextClose) return dialog.accept();
+    cancelNextClose = false;
+    return dialog.dismiss();
+  });
 
   const text = (sel) => page.$eval(sel, (el) => el.textContent.trim()).catch(() => null);
   const shot = (name) => page.screenshot({ path: path.join(OUT, name) });
@@ -150,6 +156,35 @@ async function until(what, probe, timeout = 30000) {
     return `${shown.slice(0, end).trim()}\n[exit ${/done-\d+:(\d+)/.exec(shown.slice(end))[1]}]`;
   };
 
+  const openRepo = async (tab, name, welcome = false) => {
+    await tab.click(welcome ? '.welcome .btn-primary' : '.titlebar button');
+    await tab.waitForSelector('.dialog');
+    const inputs = await tab.$$('.dialog input');
+    await inputs[0].evaluate((el) => el.select());
+    await inputs[0].type(`demo/${name}`);
+    if (welcome) {
+      await inputs[2].type(TOKEN);
+      await tab.click('.dialog summary');
+      await inputs[3].evaluate((el) => el.select());
+      await inputs[3].type(API);
+    }
+    await tab.click('.dialog .btn-primary');
+    await tab.waitForFunction(
+      (name) => document.querySelector('.titlebar-title')?.textContent.includes(`demo/${name} `) &&
+        document.querySelector('.statusbar')?.textContent.includes('Terminal: ready'),
+      { timeout: 30000 }, name,
+    );
+  };
+  const selected = (tab) => tab.$eval('.terminal-select', (el) => el.value).catch(() => '');
+  const live = async (tab, count, wanted) => {
+    await tab.waitForFunction((count, wanted) => {
+      const menu = document.querySelector('.terminal-select');
+      return menu?.value && menu.options.length === count + 1 && (!wanted || menu.value === wanted)
+        && document.querySelector('.terminal-kill:enabled');
+    }, { timeout: 30000 }, count, wanted);
+    return selected(tab);
+  };
+
   let failed = null;
   try {
     // ---- 1. pair through the address, open the repository -----------------------
@@ -159,16 +194,7 @@ async function until(what, probe, timeout = 30000) {
     await until('the helper connection', async () => (await text('.statusbar')).includes('Terminal: connected'));
     check('the editor connects to the helper', true);
 
-    await page.click('.welcome .btn-primary');
-    await page.waitForSelector('.dialog');
-    const inputs = await page.$$('.dialog input');
-    await inputs[0].type('demo/site');
-    await inputs[2].type(TOKEN);
-    await page.click('.dialog summary');
-    await inputs[3].click();
-    await inputs[3].evaluate((el) => el.select());
-    await inputs[3].type(API);
-    await page.click('.dialog .btn-primary');
+    await openRepo(page, 'site', true);
     await page.waitForSelector('.sidebar .tree .row', { timeout: 15000 });
     await page.waitForFunction(() => !!window.monaco, { timeout: 30000 });
     await until('the folder to be mounted', async () => (await text('.statusbar')).includes('Terminal: ready'));
@@ -188,11 +214,11 @@ async function until(what, probe, timeout = 30000) {
       fs.readFileSync(path.join(OUT, 'terminal-helper.log'), 'utf8').includes('can be read from here') && !(await screen()).includes('Network Volumes'),
     );
     const where = await text('.terminal-where');
-    check('the terminal panel shows where the repository is mounted', where.endsWith('/mnt/site'), where);
+    check('the terminal panel shows where the repository is mounted', where.endsWith('/mnt/demo/site'), where);
     await shot('t01-terminal.png');
 
     let out = await run('pwd && ls');
-    check('the shell starts in the repository folder', out.includes('/mnt/site') && out.includes('Cargo.toml') && out.includes('src'), out);
+    check('the shell starts in the repository folder', out.includes('/mnt/demo/site') && out.includes('Cargo.toml') && out.includes('src'), out);
     // ---- 2b. the terminal is in the colour theme ------------------------------------
     const themes = readThemes();
     const termColors = () =>
@@ -380,6 +406,69 @@ async function until(what, probe, timeout = 30000) {
     out = await run('echo "kept=[$KEPT]"');
     check('the restart button starts a fresh shell', out.includes('kept=[]'), out);
 
+    // ---- 9b. separate browser storage, one helper and one live list ----
+    const firstId = await live(page, 1);
+    await run('WHERE=original');
+    const otherContext = await browser.createBrowserContext();
+    const other = await otherContext.newPage();
+    other.on('pageerror', (err) => consoleLines.push(`[pageerror] ${err.message}`));
+    other.on('dialog', (dialog) => dialog.accept());
+    await other.goto(`${APP}#helper=${helperPort}:${secret}`, { waitUntil: 'networkidle2' });
+    await other.waitForSelector('.welcome .btn-primary');
+    await openRepo(other, 'site', true);
+    await other.click('.statusbar .status-button[title="Toggle the terminal"]');
+    await live(other, 1, firstId);
+    await page.bringToFront();
+    await page.click('.terminal-new');
+    const secondId = await live(page, 2);
+    await live(other, 2, firstId);
+    check('both browsers see the new shell and keep independent selections', firstId !== secondId &&
+      await other.$eval('.terminal-select', (menu, id) => [...menu.options].some((o) => o.value === id), secondId));
+    out = await run('echo "var=[$WHERE]"; WHERE=second');
+    check('the second shell has its own environment', out.includes('var=[]'), out);
+
+    // Switch folders while the terminal is visible, then return to shell two.
+    await openRepo(page, 'splitproxy');
+    await live(page, 1);
+    out = await run('pwd; echo "var=[$WHERE]"');
+    check('opening a different repository switches the actual shell', out.includes('/mnt/demo/splitproxy') &&
+      out.includes('var=[]') && (await text('.terminal-where')).endsWith('/mnt/demo/splitproxy'), out);
+    await live(other, 2, firstId);
+    await openRepo(page, 'site');
+    await live(page, 2, secondId);
+    out = await run('echo "var=[$WHERE]"');
+    check('returning to the first repository restores the selected shell', out.includes('var=[second]'), out);
+
+    await other.select('.terminal-select', secondId);
+    await live(other, 2, secondId);
+    await run('echo "joined-$((40 + 2))"');
+    await other.waitForFunction(() => document.querySelector('.terminal-host .xterm-rows')?.textContent.includes('joined-42'));
+    check('the second browser can join the shell and see live output', true);
+    await page.click('.terminal-host .xterm');
+    await page.keyboard.type('sleep 30\n');
+    await sleep(500);
+    cancelNextClose = true;
+    await page.click('.terminal-kill');
+    await until('the busy prompt to be cancelled', () => !cancelNextClose, 5000);
+    await live(page, 2, secondId);
+    check('cancelling a busy close keeps the same terminal', (await selected(other)) === secondId);
+    await other.bringToFront();
+    await other.click('.terminal-kill');
+    for (const tab of [page, other]) {
+      await tab.waitForSelector('.terminal-empty');
+      await tab.waitForFunction((id) => {
+        const menu = document.querySelector('.terminal-select');
+        return menu && !menu.value && menu.options.length === 2 && menu.options[1].value === id;
+      }, {}, firstId);
+    }
+    check('trash ends just the selected shell in both browsers without creating a replacement', true);
+    await otherContext.close();
+    await page.bringToFront();
+    await page.select('.terminal-select', firstId);
+    await live(page, 1, firstId);
+    out = await run('echo "var=[$WHERE]"');
+    check('the first shell survived', out.includes('var=[original]'), out);
+
     // ---- 10. more output than anyone can read ----------------------------------------------------
     const floodStarted = Date.now();
     out = await run('yes "all work and no play makes jack a dull boy" | head -c 60000000; echo "after-$((20 + 3))"', 120000);
@@ -400,10 +489,12 @@ async function until(what, probe, timeout = 30000) {
     helper.kill('SIGTERM');
     await new Promise((resolve) => helper.on('exit', resolve));
     api.kill();
-    try {
-      execFileSync('/sbin/umount', [path.join(root, 'mnt', 'site')], { stdio: 'ignore' });
-    } catch (_) {
-      /* already unmounted, as it should be */
+    for (const name of ['site', 'splitproxy']) {
+      try {
+        execFileSync('/sbin/umount', [path.join(root, 'mnt', 'demo', name)], { stdio: 'ignore' });
+      } catch (_) {
+        /* already unmounted, as it should be */
+      }
     }
     fs.rmSync(root, { recursive: true, force: true });
   }

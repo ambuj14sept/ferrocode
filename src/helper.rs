@@ -15,13 +15,18 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use ferrocode_core::git;
-use ferrocode_core::protocol::{ClientMsg, FileChange, ServerMsg, TreeFile, PROTOCOL_VERSION};
+use ferrocode_core::protocol::{
+    ClientMsg, FileChange, ServerMsg, TermTarget, TreeFile, PROTOCOL_VERSION,
+};
+use ferrocode_core::search::TextMatch;
+use ferrocode_core::terminal_view::{CloseAction, TerminalView};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
 
 use crate::actions;
-use crate::state::{AppState, FolderGit, HelperStatus, ToastKind, Workspace};
+use crate::search::{FileMatches, MAX_MATCHES};
+use crate::state::{AppState, FolderGit, HelperStatus, SearchStatus, ToastKind, Workspace};
 
 #[wasm_bindgen(module = "/js/helper_bridge.js")]
 extern "C" {
@@ -76,10 +81,16 @@ struct Conn {
     /// What the helper was last asked to mount on this connection, so the
     /// same request is not sent twice.
     asked_for: Option<String>,
+    /// Re-send the open with force: the folder is the same repository on
+    /// another branch, and whoever is looking has said to switch it.
+    force_next: bool,
+    /// The open that was declined (BranchInUse answered no): not sent again
+    /// until something about it changes.
+    declined: Option<String>,
+    /// One socket per workspace. A late event from the old folder must not
+    /// affect the new view, even while its mount is still in flight.
+    mount: Option<String>,
     next_term: u32,
-    term_starting: bool,
-    /// The shell in the current terminal has ended.
-    term_exited: bool,
 }
 
 /// Callbacks handed to JavaScript; they must stay alive as long as the page.
@@ -140,6 +151,38 @@ fn in_step(state: AppState) -> bool {
     })
 }
 
+/// Asks the helper to search its local folder for the query, returning
+/// true when it took the job (its results arrive as messages). False when
+/// there is no helper with this repository mounted, in which case the
+/// caller searches GitHub's copy itself.
+pub fn search(state: AppState, id: u64) -> bool {
+    // Only when the folder is truly there: a search sent while it is still
+    // being mounted would never be answered.
+    let mounted = state
+        .helper
+        .with_untracked(|status| matches!(status, HelperStatus::Attached { .. }));
+    if !mounted {
+        return false;
+    }
+    let query = state.search_query.get_untracked();
+    let (case_sensitive, whole_word) = (
+        state.search_case.get_untracked(),
+        state.search_word.get_untracked(),
+    );
+    log::info!("the helper's copy of the repository is being searched");
+    send(&ClientMsg::Search {
+        id,
+        query,
+        case_sensitive,
+        whole_word,
+    })
+}
+
+/// Stops the search the helper is running, if there is one.
+pub fn search_cancel() {
+    send(&ClientMsg::SearchCancel {});
+}
+
 // ---- connecting ---------------------------------------------------------------
 
 /// Called once when the app starts.
@@ -155,7 +198,9 @@ pub fn start(state: AppState) {
             }),
             on_data: Closure::new(move |id: u32, data: String| on_terminal_input(state, id, data)),
             on_resize: Closure::new(move |id: u32, cols: u16, rows: u16| {
-                send(&ClientMsg::TermResize { id, cols, rows });
+                if state.terminal.get_untracked().id() == Some(id) && in_step(state) {
+                    send(&ClientMsg::TermResize { id, cols, rows });
+                }
             }),
         });
     });
@@ -192,7 +237,7 @@ pub fn start(state: AppState) {
     }
 
     // Keep the helper on the repository that is open here.
-    let opened = Memo::new(move |_| state.workspace.with(|ws| ws.as_ref().map(Workspace::id)));
+    let opened = Memo::new(move |_| state.workspace.with(|ws| ws.as_ref().map(mount_key)));
     Effect::new(move |_| {
         let id = opened.get();
         if !CONN.with(|conn| conn.borrow().welcomed) {
@@ -202,8 +247,10 @@ pub fn start(state: AppState) {
             Some(_) => open_current(state),
             None => {
                 if in_step(state) {
+                    reset_view(state);
+                    state.helper.set(HelperStatus::Connected);
                     log::info!("asking the helper to unmount the folder");
-                    send(&ClientMsg::Close);
+                    send(&ClientMsg::Close { force: false });
                 }
             }
         }
@@ -211,7 +258,9 @@ pub fn start(state: AppState) {
     // Who commits made in the terminal are attributed to can become known
     // after the repository was opened.
     Effect::new(move |_| {
-        if state.identity.with(Option::is_some) && in_step(state) {
+        // Signing in from the open dialog can finish before the new
+        // repository loads. Never apply that identity to the old mount.
+        if !state.connect_open.get() && state.identity.with(Option::is_some) && in_step(state) {
             open_current(state);
         }
     });
@@ -223,7 +272,24 @@ fn remember(pairing: &Pairing) {
     }
 }
 
+fn reset_view(state: AppState) {
+    change_view(state, TerminalView::Requested(TermTarget::First));
+    state.shells.set(Vec::new());
+    state.folder_git.set(None);
+    state.artifacts.set(Vec::new());
+}
+
 fn connect(state: AppState) {
+    ws_close();
+    CONN.with(|conn| {
+        let mut conn = conn.borrow_mut();
+        conn.welcomed = false;
+        conn.mount = None;
+        conn.asked_for = None;
+        conn.force_next = false;
+        conn.declined = None;
+    });
+    reset_view(state);
     let Some(pairing) = CONN.with(|conn| conn.borrow().pairing.clone()) else {
         state.helper.set(HelperStatus::NotPaired);
         return;
@@ -274,8 +340,7 @@ pub fn unpair(state: AppState) {
         conn.asked_for = None;
     });
     ws_close();
-    drop_terminal(state, false);
-    state.folder_git.set(None);
+    reset_view(state);
     state.helper.set(HelperStatus::NotPaired);
     log::info!("forgot the helper pairing");
 }
@@ -294,8 +359,7 @@ fn on_close(state: AppState, was_open: bool, reason: &str) {
         conn.attempts += 1;
         (conn.attempts, conn.pairing.is_some())
     });
-    drop_terminal(state, false);
-    state.folder_git.set(None);
+    reset_view(state);
     if !paired {
         state.helper.set(HelperStatus::NotPaired);
         return;
@@ -357,11 +421,23 @@ fn tree_of(workspace: &Workspace) -> Vec<TreeFile> {
         .collect()
 }
 
-/// Asks the helper to show the repository that is open here.
+/// Keeps identical repository names from different hosts distinct.
+fn mount_key(ws: &Workspace) -> String {
+    format!("{} {}", ws.api_base, ws.id())
+}
+
 fn open_current(state: AppState) {
     let Some(workspace) = state.workspace.get_untracked() else {
         return;
     };
+    let key = mount_key(&workspace);
+    if CONN.with(|conn| conn.borrow().mount.as_ref().is_some_and(|old| old != &key)) {
+        // Closing this socket detaches its followers, not the old shells.
+        // The new socket's Welcome will open the latest workspace.
+        connect(state);
+        return;
+    }
+    CONN.with(|conn| conn.borrow_mut().mount = Some(key));
     let changes: Vec<FileChange> = state.working.with_untracked(|working| {
         working
             .iter()
@@ -387,14 +463,18 @@ fn open_current(state: AppState) {
     let repeated = CONN.with(|conn| {
         let mut conn = conn.borrow_mut();
         let repeated = conn.asked_for.as_deref() == Some(asking_for.as_str());
-        conn.asked_for = Some(asking_for);
+        conn.asked_for = Some(asking_for.clone());
         repeated
     });
-    if repeated && in_step(state) {
+    if repeated
+        && (in_step(state)
+            || CONN.with(|conn| conn.borrow().declined.as_deref() == Some(asking_for.as_str())))
+    {
         return;
     }
+    let force = CONN.with(|conn| std::mem::replace(&mut conn.borrow_mut().force_next, false));
     log::info!(
-        "asking the helper for {} at {} ({} files, {} uncommitted change(s), {})",
+        "asking the helper for {} at {} ({} files, {} uncommitted change(s), {}){}",
         workspace.id(),
         git::short(&workspace.head_sha),
         workspace.base.len(),
@@ -403,7 +483,8 @@ fn open_current(state: AppState) {
             "with the GitHub token"
         } else {
             "no token"
-        }
+        },
+        if force { ", switching whatever branch is mounted" } else { "" }
     );
     let sent = send(&ClientMsg::Open {
         owner: workspace.owner.clone(),
@@ -416,6 +497,7 @@ fn open_current(state: AppState) {
         identity,
         tree: tree_of(&workspace),
         changes,
+        force,
     });
     if sent && !in_step(state) {
         state.helper.set(HelperStatus::Opening);
@@ -425,7 +507,11 @@ fn open_current(state: AppState) {
 /// Asks the helper again to mount the open repository, after it was
 /// unmounted or could not be mounted.
 pub fn remount(state: AppState) {
-    CONN.with(|conn| conn.borrow_mut().asked_for = None);
+    CONN.with(|conn| {
+        let mut conn = conn.borrow_mut();
+        conn.asked_for = None;
+        conn.declined = None;
+    });
     open_current(state);
 }
 
@@ -523,22 +609,111 @@ fn on_message(state: AppState, text: &str) {
             );
             state.helper.set(HelperStatus::Attached { folder });
         }
+        ServerMsg::BranchInUse {
+            owner,
+            repo,
+            branch,
+            folder,
+        } => {
+            // The folder is this repository on another branch. Whoever is
+            // looking at it is asked before it is switched.
+            let Some(wanted) = state.workspace.with_untracked(|ws| {
+                ws.as_ref()
+                    .filter(|ws| ws.owner == owner && ws.repo == repo)
+                    .map(|ws| ws.branch.clone())
+            }) else {
+                return;
+            };
+            log::info!(
+                "{owner}/{repo} is mounted on {branch} in {folder}; asking whether to switch it to {wanted}"
+            );
+            let message = format!(
+                "{owner}/{repo} is already mounted on branch {branch} in\n{folder}.\n\
+                 \n\
+                 Switch the folder to {wanted}? This ends all its terminals in all browsers."
+            );
+            let switch = web_sys::window()
+                .and_then(|window| window.confirm_with_message(&message).ok())
+                .unwrap_or(false);
+            if switch {
+                CONN.with(|conn| conn.borrow_mut().force_next = true);
+                remount(state);
+            } else {
+                let declined = CONN.with(|conn| conn.borrow().asked_for.clone());
+                CONN.with(|conn| conn.borrow_mut().declined = declined);
+                state.helper.set(HelperStatus::Connected);
+            }
+        }
         ServerMsg::Closed { reason } => {
-            log::info!("the helper unmounted the folder: {reason}");
+            log::info!("detached from the helper folder: {reason}");
             CONN.with(|conn| conn.borrow_mut().asked_for = None);
-            drop_terminal(state, false);
-            state.folder_git.set(None);
+            reset_view(state);
             state.helper.set(HelperStatus::Connected);
         }
         ServerMsg::Failed { what, error } => {
             log::error!("the helper failed while {what}: {error}");
             state.notify(ToastKind::Error, format!("Helper: {what} failed. {error}"));
-            if state
-                .helper
-                .with_untracked(|status| *status == HelperStatus::Opening)
-            {
+            if what == "opening the repository" {
+                reset_view(state);
                 CONN.with(|conn| conn.borrow_mut().asked_for = None);
                 state.helper.set(HelperStatus::Connected);
+            }
+        }
+        ServerMsg::FolderBusy {
+            owner,
+            repo,
+            command,
+        } => {
+            // This tab closed the repository, but a command is running in
+            // its folder's shell. Whoever is looking is asked before it is
+            // ended; declining leaves the folder for the idle unmount.
+            log::info!(
+                "\"{command}\" is running in {owner}/{repo}'s folder; asking whether to end it"
+            );
+            let message = format!(
+                "\"{command}\" is still running in {owner}/{repo}'s folder.\n\
+                 \n\
+                 End all terminals in this folder and unmount it? Otherwise the folder stays \
+                 mounted while it runs, and a while after."
+            );
+            let end = web_sys::window()
+                .and_then(|window| window.confirm_with_message(&message).ok())
+                .unwrap_or(false);
+            if end {
+                send(&ClientMsg::Close { force: true });
+            } else {
+                // Release this editor's attachment so the idle timeout
+                // can start once the command finishes.
+                connect(state);
+            }
+        }
+        ServerMsg::Terminals { shells } => state.shells.set(shells),
+        ServerMsg::TermAttached { id, shell } => {
+            if state.terminal.get_untracked() == TerminalView::Connecting(id) {
+                remember_selection(state, shell);
+                state.terminal.set(TerminalView::Live { id, shell });
+            }
+        }
+        ServerMsg::TermBusy { id, command } => {
+            let view = state.terminal.get_untracked();
+            if let TerminalView::Closing {
+                id: expected,
+                shell,
+                ..
+            } = view
+            {
+                if id != expected {
+                    return;
+                }
+                let prompt = format!(
+                    "\"{command}\" is running in Terminal {shell}.\n\nEnd this terminal for all connected browsers?"
+                );
+                let confirmed = web_sys::window()
+                    .and_then(|w| w.confirm_with_message(&prompt).ok())
+                    .unwrap_or(false);
+                if !confirmed || !send(&ClientMsg::TermClose { id, force: true }) {
+                    state.terminal.set(view.cancel_close());
+                }
             }
         }
         ServerMsg::Changed { path, content } => actions::apply_folder_change(state, &path, content),
@@ -554,19 +729,22 @@ fn on_message(state: AppState, text: &str) {
                 upstream,
             },
         ),
-        ServerMsg::TermOutput { id, data } => term_write(id, &data),
+        ServerMsg::TermOutput { id, data } => {
+            if state.terminal.get_untracked().id() == Some(id) {
+                term_write(id, &data);
+            }
+        }
         ServerMsg::TermExit { id, code } => {
-            if state.term_id.get_untracked() == Some(id) {
-                CONN.with(|conn| conn.borrow_mut().term_exited = true);
-                let how = match code {
-                    Some(code) => format!("exit code {code}"),
-                    None => "no exit code".to_string(),
-                };
-                log::info!("the shell in the terminal ended ({how})");
-                term_print(
-                    id,
-                    &format!("\r\n\x1b[2m[the shell ended: {how}. Press Enter for a new one.]\x1b[0m\r\n"),
-                );
+            let view = state.terminal.get_untracked();
+            if view.id() != Some(id) {
+                return;
+            }
+            let next = view.ended(id, code.is_some());
+            if let (TerminalView::Exited(_), Some(code)) = (next, code) {
+                term_print(id, &format!("\r\n\x1b[2m[the shell ended: exit code {code}. Press Enter for a new one.]\x1b[0m\r\n"));
+                state.terminal.set(next);
+            } else {
+                change_view(state, next);
             }
         }
         ServerMsg::Artifacts { items } => {
@@ -601,7 +779,39 @@ fn on_message(state: AppState, text: &str) {
             };
             log::log!(target: "helper", level, "[{target}] {message}");
         }
+        ServerMsg::SearchResults { id, path, matches } => {
+            on_search_results(state, id, path, matches)
+        }
+        ServerMsg::SearchDone { id, files, truncated } => {
+            on_search_done(state, id, files, truncated)
+        }
         ServerMsg::Pong => {}
+    }
+}
+
+/// Matches from the helper's search — only the one this browser started,
+/// and no more than the match limit.
+fn on_search_results(state: AppState, id: u64, path: String, matches: Vec<TextMatch>) {
+    if id == state.search_generation.get_untracked() {
+        state.search_results.update(|results| {
+            let found: usize = results.iter().map(|file| file.matches.len()).sum();
+            if found < MAX_MATCHES {
+                results.push(FileMatches { path, matches });
+            }
+        });
+    }
+}
+
+/// The helper's search is over — if it is the one this browser started.
+fn on_search_done(state: AppState, id: u64, files: usize, truncated: bool) {
+    if id == state.search_generation.get_untracked() {
+        log::debug!("the helper's search looked at {files} file(s)");
+        let capped = state.search_results.with_untracked(|results| {
+            results.iter().map(|file| file.matches.len()).sum::<usize>() >= MAX_MATCHES
+        });
+        state.search_status.set(SearchStatus::Done {
+            truncated: truncated || capped,
+        });
     }
 }
 
@@ -647,53 +857,87 @@ fn on_git_head(state: AppState, folder: FolderGit) {
 
 // ---- the terminal ---------------------------------------------------------------------
 
-/// Shows the folder's shell in `container`: the one that is running there
-/// (it outlives a reload of this page) or a new one. Does nothing if one is
-/// already shown or the folder is not mounted.
-pub fn show_terminal(state: AppState, container: web_sys::HtmlElement) {
-    let ready = |state: AppState| {
-        state.term_id.with_untracked(Option::is_none)
-            && state
-                .helper
-                .with_untracked(|status| matches!(status, HelperStatus::Attached { .. }))
-    };
-    if !ready(state)
-        || CONN.with(|conn| std::mem::replace(&mut conn.borrow_mut().term_starting, true))
-    {
+/// Selection is local to the tab, while the list comes from the helper.
+fn selection_key(state: AppState) -> Option<(web_sys::Storage, String)> {
+    let key = state
+        .workspace
+        .with_untracked(|ws| ws.as_ref().map(mount_key))?;
+    let storage = web_sys::window()?.session_storage().ok().flatten()?;
+    Some((storage, format!("ferrocode.terminal.{key}")))
+}
+
+fn remember_selection(state: AppState, number: u64) {
+    if let Some((storage, key)) = selection_key(state) {
+        let _ = storage.set_item(&key, &number.to_string());
+    }
+}
+
+fn previous_shell(state: AppState) -> Option<u64> {
+    let (storage, key) = selection_key(state)?;
+    let number = storage.get_item(&key).ok()??.parse().ok()?;
+    state
+        .shells
+        .with_untracked(|list| list.contains(&number))
+        .then_some(number)
+}
+
+/// Dispose only the local xterm. Killing the underlying PTY is explicit.
+fn change_view(state: AppState, next: TerminalView) {
+    let previous = state.terminal.get_untracked();
+    state.terminal.set(next);
+    if let Some(id) = previous.id() {
+        term_close(id);
+    }
+}
+
+pub fn select_terminal(state: AppState, target: TermTarget) {
+    let view = state.terminal.get_untracked();
+    if view.pending() || view.shell().map(TermTarget::Join) == Some(target) {
         return;
     }
+    change_view(state, TerminalView::Requested(target));
+}
+
+pub fn show_terminal(state: AppState, container: web_sys::HtmlElement) {
+    let TerminalView::Requested(mut target) = state.terminal.get_untracked() else {
+        return;
+    };
+    if target == TermTarget::First {
+        if let Some(previous) = previous_shell(state) {
+            target = TermTarget::Join(previous);
+        }
+    }
+    // Allocate before awaiting xterm.js. A repository change invalidates
+    // this id, even if the next folder is already mounted when it loads.
+    let id = CONN.with(|conn| {
+        let mut conn = conn.borrow_mut();
+        conn.next_term += 1;
+        conn.next_term
+    });
+    state.terminal.set(TerminalView::Connecting(id));
     spawn_local(async move {
         let loaded = term_load().await;
-        CONN.with(|conn| conn.borrow_mut().term_starting = false);
-        match loaded {
-            Ok(version) => log::debug!(
-                "xterm.js {} is loaded",
-                version.as_string().unwrap_or_default()
-            ),
-            Err(error) => {
-                log::error!("could not load the terminal (xterm.js): {error:?}");
-                state.notify(
-                    ToastKind::Error,
-                    "The terminal could not be loaded (xterm.js comes from a CDN; check the network).",
-                );
-                return;
-            }
-        }
-        if !ready(state) {
+        if state.terminal.get_untracked() != TerminalView::Connecting(id) {
             return;
         }
-        let id = CONN.with(|conn| {
-            let mut conn = conn.borrow_mut();
-            conn.next_term += 1;
-            conn.term_exited = false;
-            conn.next_term
-        });
+        if let Err(error) = loaded {
+            log::error!("could not load the terminal (xterm.js): {error:?}");
+            state.notify(
+                ToastKind::Error,
+                "The terminal could not be loaded. Check the network and try again.",
+            );
+            state.terminal.set(TerminalView::Empty);
+            return;
+        }
         let size = CALLBACKS.with(|callbacks| {
             callbacks.borrow().as_ref().map(|callbacks| {
                 term_open(id, &container, &callbacks.on_data, &callbacks.on_resize)
             })
         });
-        let Some(size) = size else { return };
+        let Some(size) = size else {
+            state.terminal.set(TerminalView::Empty);
+            return;
+        };
         let dimension = |index: u32, fallback: u16| {
             size.get(index)
                 .as_f64()
@@ -702,40 +946,53 @@ pub fn show_terminal(state: AppState, container: web_sys::HtmlElement) {
                 .unwrap_or(fallback)
         };
         let (cols, rows) = (dimension(0, 80), dimension(1, 24));
-        state.term_id.set(Some(id));
-        log::info!("terminal {id}: showing the shell in the folder ({cols}×{rows})");
-        send(&ClientMsg::TermOpen { id, cols, rows });
+        if !send(&ClientMsg::TermOpen {
+            id,
+            target,
+            cols,
+            rows,
+        }) {
+            change_view(state, TerminalView::Empty);
+        }
     });
 }
 
 fn on_terminal_input(state: AppState, id: u32, data: String) {
-    if CONN.with(|conn| conn.borrow().term_exited) {
-        if data.contains('\r') {
-            restart_terminal(state);
-        }
+    let view = state.terminal.get_untracked();
+    if view.id() != Some(id) || !in_step(state) {
         return;
     }
-    send(&ClientMsg::TermInput { id, data });
-}
-
-/// Removes the terminal from the page; with `tell_helper`, also ends its shell.
-fn drop_terminal(state: AppState, tell_helper: bool) {
-    if let Some(id) = state.term_id.get_untracked() {
-        term_close(id);
-        if tell_helper {
-            send(&ClientMsg::TermClose { id });
+    match view {
+        TerminalView::Exited(_) if data.contains('\r') => select_terminal(state, TermTarget::New),
+        TerminalView::Live { .. } => {
+            send(&ClientMsg::TermInput { id, data });
         }
-        state.term_id.set(None);
+        _ => {}
     }
 }
 
-/// Ends the shell and starts a fresh one (the panel notices there is none).
-pub fn restart_terminal(state: AppState) {
-    drop_terminal(state, true);
+pub fn close_terminal(state: AppState, action: CloseAction) {
+    match state.terminal.get_untracked() {
+        TerminalView::Live { id, shell } => {
+            if send(&ClientMsg::TermClose { id, force: false }) {
+                state
+                    .terminal
+                    .set(TerminalView::Closing { id, shell, action });
+            }
+        }
+        TerminalView::Exited(_) => change_view(
+            state,
+            match action {
+                CloseAction::Kill => TerminalView::Empty,
+                CloseAction::Restart => TerminalView::Requested(TermTarget::New),
+            },
+        ),
+        _ => {}
+    }
 }
 
 pub fn focus_terminal(state: AppState) {
-    if let Some(id) = state.term_id.get_untracked() {
+    if let Some(id) = state.terminal.get_untracked().id() {
         term_focus(id);
     }
 }

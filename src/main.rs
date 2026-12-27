@@ -6,8 +6,11 @@ mod editor;
 mod github;
 mod helper;
 mod logging;
+mod route;
+mod search;
 mod state;
 mod storage;
+mod tabs;
 mod theme;
 mod ui;
 

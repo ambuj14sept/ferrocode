@@ -28,8 +28,14 @@ cargo run -p ferrocode-helper -- serve
 ```
 
 The helper prints an address such as
-`http://localhost:8080/#helper=7717:<secret>`. Open it once; the browser
-remembers the pairing and takes the secret out of the address bar.
+`http://localhost:8080/#helper=7717:<secret>`. Open it once in each browser
+on this computer. Each browser remembers the pairing and removes the secret
+from its address bar. Keep this link private. Anyone with access to the
+helper can run commands as you.
+
+Multiple terminals require protocol 3. When upgrading, finish any running
+commands, restart the helper from the same checkout as the editor, and
+reload each browser.
 
 **"Operation not permitted" in the terminal.** macOS counts a mounted
 repository as a network volume and decides who may read one by the
@@ -81,7 +87,7 @@ network access); the terminal needs that.
 With the helper running:
 
 6. **Terminal** (status bar, or the terminal icon): your login shell, in a
-   folder that shows the repository (`~/ferrocode/<repo>` by default). An
+   folder that shows the repository (`~/ferrocode/<owner>/<repo>` by default). An
    edit in the editor is in that folder at once; a file a command changes
    shows up in the editor.
 7. `git` works there: `status`, `diff`, `commit`, `push`, `pull`. Commits
@@ -91,10 +97,28 @@ With the helper running:
    **Builds** tab then lists it, to download, publish to a GitHub release,
    or delete.
 
-The shell belongs to the folder, not to the page. Reload or close the page
-and it keeps running (a long build carries on); open the page again and the
-terminal shows the same shell with its recent output. It ends when you press
-the restart button, open another repository or branch, or stop the helper.
+### Terminals in more than one browser
+
+Open the same repository and branch with the same GitHub credentials in
+each paired browser. The terminal menu lists the shells for that repository.
+Choose **+** to start a separate shell or select a terminal to join it.
+Browsers on the same shell share input, commands and recent output. Each
+tab can select a different shell.
+
+Opening a different repository switches the panel to a shell in that
+repository. Return to the first repository in that tab to resume the last
+selected shell. A reload also restores the selection. If the shell is
+gone, the editor joins the first live shell or starts one.
+
+**Trash** ends the selected shell for everyone viewing it. The panel stays
+empty until you choose another shell or create one. **Restart** ends that
+shell and creates a fresh one for your tab. Both ask for confirmation when
+the helper detects a running command.
+
+Closing a browser tab leaves the shells running. By default the helper
+unmounts a folder after ten minutes with no attached editor and no detected
+running commands. Explicitly closing the repository in the last editor,
+unmounting the folder or stopping the helper ends its shells.
 
 ## Themes
 
@@ -244,6 +268,7 @@ core/                 pure Rust shared by both sides; unit-tested natively
   tree.rs             explorer rows, file filter, path validation
   repo_ref.rs         parsing owner/repo and GitHub URLs
   protocol.rs         the messages between editor and helper
+  terminal_view.rs    terminal selection and close/restart state for each tab
   theme.rs            colour themes, and what the page, Monaco and the
                       terminal are told for one; theme/builtin.rs is the table
 src/                  the editor (WebAssembly, Leptos)
@@ -303,7 +328,7 @@ cd e2e && npm install
 npm test                                # 52 browser checks against a mock GitHub API
 npm run test:themes                     # 46 browser checks of the themes, all 38 of them
 cargo build -p ferrocode-helper
-npm run test:terminal                   # 40 browser checks with the real helper
+npm run test:terminal                   # browser checks with the real helper
 npm run test:refused                    # 6 more: the machine refuses to let the folder be read
 npm run smoke -- owner/repo ['command' ...]   # optional: against github.com itself
 ```
@@ -331,7 +356,8 @@ npm run smoke -- owner/repo ['command' ...]   # optional: against github.com its
   token. It builds a Rust project with the installed `cargo` in the mounted
   folder, stores and publishes the binary, and commits from both sides. It
   also checks that the terminal is in the theme's colours and is recoloured
-  when the theme changes.
+  when the theme changes. Two separate Chrome profiles exercise the shared
+  terminal list, a repository switch, joining a shell and killing it.
 - `npm run test:refused` starts the helper under a restriction that refuses
   every read inside the mounted folder (`sandbox-exec`), which is what macOS
   does to a helper started from an application without "Network Volumes".
@@ -375,16 +401,12 @@ and the deployed site itself with `APP_URL=https://your.host/ferrocode/`.
   pushing from the terminal and publishing a release are tested against the
   local stand-in only. Public repositories on github.com are covered by
   `npm run smoke`.
-- **One repository and one shell at a time** per helper. Two pages on the
-  same repository share the shell. A page that opens another repository
-  takes the folder over: the shell of the first one ends, and what was
-  running in it with it.
-- **Which repository is open is remembered once per browser, not per tab.**
-  Two tabs can work on two repositories, and their uncommitted changes are
-  kept apart. But a reload, or a new tab, opens the repository that was
-  opened, pulled or committed to last in any tab, with its own open files;
-  there is no list of recent repositories to choose from. Two tabs on the
-  same repository and branch do not see each other's edits until a reload.
+- **One mounted branch per repository.** Different repositories can be
+  mounted at once. Switching a mounted repository to a different branch
+  asks for confirmation and ends its shells in all browsers.
+- Each repository has its own address. Within one browser, the editor asks
+  before taking over editing from another tab on the same repository and
+  branch. The terminal menu is shared by browsers paired to the same helper.
 - **Text files up to 2 MB** in the editor. Binary and larger files are listed
   but not editable; commits preserve them untouched. In the folder they are
   ordinary files.

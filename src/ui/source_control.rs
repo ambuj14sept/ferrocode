@@ -33,6 +33,7 @@ pub fn SourceControl() -> impl IntoView {
 
     let can_commit = move || {
         state.has_token.get()
+            && !state.locked_out.get()
             && state.busy.with(Option::is_none)
             && state.changes.with(|changes| !changes.is_empty())
             && conflicts() == 0

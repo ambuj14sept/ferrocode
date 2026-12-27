@@ -12,14 +12,23 @@ use leptos::task::spawn_local;
 use crate::editor;
 use crate::github::{Client, GhError, NewTreeEntry, DEFAULT_API_BASE};
 use crate::logging::now_ms;
+use crate::route;
 use crate::state::{AppState, PushedCommit, Session, ToastKind, Workspace};
 use crate::storage::{self, CachedBlob};
+use crate::tabs;
 
 /// Files larger than this are not loaded into the editor.
 const MAX_EDITABLE_BYTES: u64 = 2 * 1024 * 1024;
 
 fn client_for(ws: &Workspace) -> Client {
     Client::new(&ws.api_base, &ws.owner, &ws.repo, storage::token())
+}
+
+thread_local! {
+    /// Bumped whenever a workspace activation starts, so one that has been
+    /// overtaken (the user navigating on while it loads) stops before it
+    /// overwrites the newer one's state.
+    static ACTIVATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Runs `work` with the status bar showing `label`, clearing it afterwards
@@ -182,16 +191,46 @@ pub async fn open_repository(state: AppState, input: ConnectInput) -> Result<(),
 
     let id = workspace.id();
     activate_workspace(state, workspace, Session::default()).await;
+    // From here on the address names the repository, so reload, duplicate,
+    // bookmark and Back all stay on it.
+    if state.workspace.with_untracked(|ws| ws.as_ref().map(Workspace::id)) == Some(id.clone()) {
+        if let Some(opened) = route::Route::from_id(&id) {
+            route::push(&opened);
+        }
+    }
     log::info!("opened {id} in {:.0}ms", now_ms() - started);
     Ok(())
 }
 
 /// Makes `workspace` the open one and loads its stored local changes.
 async fn activate_workspace(state: AppState, workspace: Workspace, session: Session) {
+    let ticket = ACTIVATION.with(|counter| {
+        counter.set(counter.get() + 1);
+        counter.get()
+    });
+    let still_current = || ACTIVATION.with(|counter| counter.get() == ticket);
+    let id = workspace.id();
+
+    // Park the tabs of the workspace being left, if any, so it reopens
+    // where it was.
+    if let Some(old) = state.workspace.get_untracked() {
+        if old.id() != id {
+            let (old_id, old_session) = (
+                old.id(),
+                Session {
+                    tabs: state.tabs.get_untracked(),
+                    active: state.active.get_untracked(),
+                    expanded: state.expanded.get_untracked(),
+                },
+            );
+            storage::spawn("saving the session", async move {
+                storage::save_session(&old_id, &old_session).await
+            });
+        }
+    }
     if state.editor_ready.get_untracked() {
         editor::close_all();
     }
-    let id = workspace.id();
 
     let mut working = match storage::load_working(&id).await {
         Ok(working) => working,
@@ -200,6 +239,10 @@ async fn activate_workspace(state: AppState, workspace: Workspace, session: Sess
             Default::default()
         }
     };
+    if !still_current() {
+        log::debug!("another workspace became current while {id} was loading; leaving it to that one");
+        return;
+    }
     // Changes the repository has since caught up with are no longer changes.
     let stale = changes::prune(&workspace.base, &mut working);
     if !stale.is_empty() {
@@ -228,6 +271,10 @@ async fn activate_workspace(state: AppState, workspace: Workspace, session: Sess
     if let Err(error) = storage::save_workspace(&workspace).await {
         log::error!("could not save the workspace: {error}");
     }
+    let recent_id = id.clone();
+    storage::spawn("remembering the repository", async move {
+        storage::touch_recent(&recent_id).await
+    });
 
     state.working.set(working);
     state.workspace.set(Some(workspace));
@@ -241,48 +288,95 @@ async fn activate_workspace(state: AppState, workspace: Workspace, session: Sess
     state.last_commit.set(None);
     state.connect_open.set(false);
 
+    // One tab edits a repository: claim it across this browser's tabs. A
+    // second tab opening the same repository+branch is asked whether to
+    // use it here, and whichever loses becomes read-only.
+    let claim_id = id.clone();
+    spawn_local(tabs::claim(state, claim_id, true));
+
     if let Some(path) = active {
         open_file(state, path, false).await;
     }
 }
 
-/// Reopens the workspace this browser had open, without touching the network,
-/// then checks in the background whether the branch has moved.
+/// Starts this tab on the repository its address names: the copy stored in
+/// this browser, or fetched from GitHub for a link opened in a fresh one.
+/// Without one, the welcome screen shows the recent repositories.
 pub async fn restore_session(state: AppState) {
     state.has_token.set(storage::token().is_some());
+    if let Err(error) = storage::migrate_stored_workspace().await {
+        log::error!("could not move the stored workspace to the new layout: {error}");
+    }
+    let Some(route) = route::current() else {
+        log::info!("the address names no repository; showing the welcome screen");
+        state.restored.set(true);
+        return;
+    };
+    log::info!("the address names {}", route.id());
+    if let Err(error) = open_route(state, route).await {
+        log::error!("could not open the repository the address names: {error}");
+        state.notify(
+            ToastKind::Error,
+            format!("Could not open the repository in the address: {error}"),
+        );
+    }
+    state.restored.set(true);
+}
 
-    let workspace = match storage::load_workspace().await {
-        Ok(Some(workspace)) => workspace,
-        Ok(None) => {
-            log::info!("no workspace stored in this browser; showing the welcome screen");
-            state.restored.set(true);
-            return;
-        }
-        Err(error) => {
-            log::error!("could not read the stored workspace: {error}");
-            state.restored.set(true);
-            return;
-        }
+/// Opens the repository a route names: from browser storage when this
+/// browser has it (fast, and its uncommitted edits are already here),
+/// otherwise from GitHub.
+pub async fn open_route(state: AppState, route: route::Route) -> Result<(), String> {
+    let stored = if route.branch.is_some() {
+        storage::load_workspace(&route.id()).await
+    } else {
+        storage::load_branchless_workspace(&route.owner, &route.repo).await
     };
-    let session = match storage::load_session().await {
-        Ok(session) => session.unwrap_or_default(),
-        Err(error) => {
-            log::warn!("could not read the stored session: {error}");
-            Session::default()
-        }
-    };
+    if let Ok(Some(workspace)) = stored {
+        let id = workspace.id();
+        let session = match storage::load_session(&id).await {
+            Ok(session) => session.unwrap_or_default(),
+            Err(error) => {
+                log::warn!("could not read the stored session: {error}");
+                Session::default()
+            }
+        };
+        log::info!(
+            "restoring {id} at {} from browser storage ({} files, {} tab(s))",
+            git::short(&workspace.head_sha),
+            workspace.base.len(),
+            session.tabs.len()
+        );
+        activate_workspace(state, workspace, session).await;
+        check_upstream(state).await;
+        return Ok(());
+    }
+    // Not stored here: a bookmarked link, or a browser that never opened it.
+    // GitHub has the repository; the stored token (if any) comes along.
     log::info!(
-        "restoring {} at {} from browser storage ({} files, {} tab(s))",
-        workspace.id(),
-        git::short(&workspace.head_sha),
-        workspace.base.len(),
-        session.tabs.len()
+        "{} is not stored in this browser; opening it from GitHub",
+        route.id()
     );
+    open_repository(
+        state,
+        ConnectInput {
+            repo: format!("{}/{}", route.owner, route.repo),
+            branch: route.branch.clone().unwrap_or_default(),
+            token: storage::token().unwrap_or_default(),
+            api_base: storage::api_base().unwrap_or_default(),
+        },
+    )
+    .await
+}
+
+/// Checks that the saved token still works and whether the branch has moved
+/// on GitHub since the workspace was stored.
+async fn check_upstream(state: AppState) {
+    let Some(workspace) = state.workspace.get_untracked() else {
+        return;
+    };
     let client = client_for(&workspace);
     let (branch, known_head) = (workspace.branch.clone(), workspace.head_sha.clone());
-    activate_workspace(state, workspace, session).await;
-    state.restored.set(true);
-
     if client.token.is_some() {
         match client.user().await {
             Ok(user) => {
@@ -318,11 +412,20 @@ pub async fn close_workspace(state: AppState) {
     else {
         return;
     };
-    log::info!("closing {id}; its uncommitted changes stay stored in this browser");
+    log::info!("closing {id}; it stays in this browser's recent repositories");
     if state.editor_ready.get_untracked() {
         editor::flush();
         editor::close_all();
     }
+    // The tabs as they are, so the repository reopens where it was left.
+    let session = Session {
+        tabs: state.tabs.get_untracked(),
+        active: state.active.get_untracked(),
+        expanded: state.expanded.get_untracked(),
+    };
+    storage::spawn("saving the session", async move {
+        storage::save_session(&id, &session).await
+    });
     state.tabs.set(Vec::new());
     state.active.set(None);
     state.placeholder.set(None);
@@ -332,14 +435,18 @@ pub async fn close_workspace(state: AppState) {
     state.expanded.set(Default::default());
     state.remote_ahead.set(false);
     state.last_commit.set(None);
-    if let Err(error) = storage::clear_workspace().await {
-        log::error!("could not clear the stored workspace: {error}");
-    }
+    state.locked_out.set(false);
+    state.takeover_open.set(None);
+    state.quick_open.set(false);
+    tabs::release_held();
+    // The stored workspace and its uncommitted edits stay (the welcome screen
+    // lists them); only this tab's address drops the repository.
+    route::push_none();
 }
 
 // ---- opening and showing files ------------------------------------------------
 
-enum Loaded {
+pub(crate) enum Loaded {
     Text(String),
     /// The file exists but cannot be shown as text; the string says why.
     Unavailable(String),
@@ -347,7 +454,7 @@ enum Loaded {
 
 /// The repository's version of a file: from the browser cache if it has been
 /// read before, otherwise from GitHub.
-async fn load_base(state: AppState, path: &str) -> Result<Loaded, String> {
+pub(crate) async fn load_base(state: AppState, path: &str) -> Result<Loaded, String> {
     let found = state.workspace.with_untracked(|ws| {
         let ws = ws.as_ref()?;
         Some((ws.base.get(path)?.clone(), client_for(ws)))
@@ -421,6 +528,12 @@ async fn load_base(state: AppState, path: &str) -> Result<Loaded, String> {
 
 /// Opens `path` in a tab (adding one if needed) and shows it; with `diff`,
 /// against the repository's version.
+/// Opens a file and puts the cursor on one of its lines (a search result).
+pub async fn open_file_at(state: AppState, path: String, line: u32) {
+    open_file(state.clone(), path.clone(), false).await;
+    editor::reveal_line(&path, line);
+}
+
 pub async fn open_file(state: AppState, path: String, diff: bool) {
     if state.workspace.with_untracked(Option::is_none) {
         return;
@@ -627,6 +740,9 @@ pub fn toggle_dir(state: AppState, path: &str) {
 
 /// Creates an empty file at the path the user typed and opens it.
 pub fn create_file(state: AppState, input: &str) -> Result<(), String> {
+    if state.locked_out.get_untracked() {
+        return Err("Another tab of this browser is editing this repository.".to_string());
+    }
     let path = tree::validate_new_path(input)?;
     let live = state.workspace.with_untracked(|ws| {
         ws.as_ref().map(|ws| {
@@ -673,6 +789,13 @@ pub fn create_file(state: AppState, input: &str) -> Result<(), String> {
 }
 
 pub fn delete_file(state: AppState, path: &str) {
+    if state.locked_out.get_untracked() {
+        state.notify(
+            ToastKind::Error,
+            "Another tab of this browser is editing this repository.".to_string(),
+        );
+        return;
+    }
     close_tab_if_open(state, path);
     let removed = state.workspace.with_untracked(|ws| {
         let Some(ws) = ws else { return false };
@@ -1022,6 +1145,9 @@ pub async fn commit_and_push(
     message: String,
     new_branch: Option<String>,
 ) -> Result<PushedCommit, String> {
+    if state.locked_out.get_untracked() {
+        return Err("Another tab of this browser is editing this repository; take over or reload to commit.".to_string());
+    }
     let message = message.trim().to_string();
     if message.is_empty() {
         return Err("Enter a commit message.".into());
@@ -1240,6 +1366,14 @@ pub async fn commit_and_push(
             }
             if let Err(error) = storage::clear_working(&old_id, &remaining).await {
                 log::error!("could not move stored changes to the new branch: {error}");
+            }
+            // The stored session and the recent-repository entry follow the
+            // new branch, and the address names it from here on.
+            if let Err(error) = storage::rename_workspace(&old_id, &new_id).await {
+                log::error!("could not move the stored workspace to the new branch: {error}");
+            }
+            if let Some(opened) = route::Route::from_id(&new_id) {
+                route::push(&opened);
             }
         } else {
             for path in &still_dirty {

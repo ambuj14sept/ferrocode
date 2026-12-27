@@ -5,15 +5,19 @@ mod editor_area;
 mod explorer;
 mod log_panel;
 mod panel;
+mod quick_open;
+mod search_panel;
 mod source_control;
+mod takeover;
 mod theme_picker;
 
 use ferrocode_core::git;
+use leptos::leptos_dom::helpers::window_event_listener;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::state::{AppState, HelperStatus, PanelTab, Session, SidebarView, ToastKind};
-use crate::{actions, github, helper, logging, storage, theme};
+use crate::{actions, editor, github, helper, logging, route, storage, tabs, theme};
 
 /// Shows `tab` in the bottom panel, or closes the panel if it is already
 /// showing it.
@@ -48,20 +52,84 @@ pub fn App() -> impl IntoView {
     spawn_local(actions::restore_session(state));
     helper::start(state);
 
-    // Remember open tabs and expanded folders across reloads.
+    // Remember open tabs and expanded folders across reloads, per repository.
     Effect::new(move |_| {
+        let id = state.workspace.with(|ws| ws.as_ref().map(|ws| ws.id()));
         let session = Session {
             tabs: state.tabs.get(),
             active: state.active.get(),
             expanded: state.expanded.get(),
         };
-        let ready = state.restored.get() && state.workspace.with(Option::is_some);
-        if ready {
-            storage::spawn("saving the session", async move {
-                storage::save_session(&session).await
-            });
+        if state.restored.get() {
+            if let Some(id) = id {
+                storage::spawn("saving the session", async move {
+                    storage::save_session(&id, &session).await
+                });
+            }
         }
     });
+
+    // Follow the address bar: Back and Forward move to the repository the
+    // address names (or away from one when it names none).
+    route::on_change(move |route| {
+        let current = state.workspace.with_untracked(|ws| ws.as_ref().map(|ws| ws.id()));
+        match route {
+            Some(route) if current.as_deref().is_some_and(|id| route.names(id)) => {}
+            Some(route) => spawn_local(async move {
+                if let Err(error) = actions::open_route(state, route).await {
+                    log::error!("could not follow the address: {error}");
+                    state.notify(
+                        ToastKind::Error,
+                        format!("Could not open the repository in the address: {error}"),
+                    );
+                }
+            }),
+            None => {
+                if current.is_some() {
+                    spawn_local(actions::close_workspace(state));
+                }
+            }
+        }
+    });
+
+    // One tab per repository: when another tab takes over, every editor in
+    // this one becomes read-only (and editable again if it takes back).
+    Effect::new(move |_| {
+        let locked_out = state.locked_out.get();
+        if state.editor_ready.get() {
+            editor::set_read_only(locked_out);
+        }
+    });
+
+    // A read-only tab quietly retries the claim when it comes back to the
+    // front: the other tab may have closed, and then editing returns here.
+    {
+        let handle = window_event_listener(leptos::ev::visibilitychange, move |_| {
+            let visible = web_sys::window()
+                .and_then(|window| window.document())
+                .is_some_and(|document| !document.hidden());
+            if visible && state.locked_out.get_untracked() {
+                spawn_local(tabs::retry(state));
+            }
+        });
+        on_cleanup(move || handle.remove());
+    }
+
+    // And also on a timer: the other tab may close while this one stays in
+    // the foreground, in which case no visibility change will ever come.
+    // Keyboard shortcuts that work over the whole window.
+    install_shortcuts(state);
+
+    set_interval(
+        move || {
+            if state.locked_out.get_untracked()
+                && state.takeover_open.get_untracked().is_none()
+            {
+                spawn_local(tabs::retry(state));
+            }
+        },
+        std::time::Duration::from_secs(3),
+    );
 
     view! {
         <div class="app">
@@ -72,6 +140,9 @@ pub fn App() -> impl IntoView {
                     <aside class="sidebar">
                         {move || match state.sidebar.get() {
                             SidebarView::Explorer => view! { <explorer::Explorer/> }.into_any(),
+                            SidebarView::Search => {
+                                view! { <search_panel::SearchPanel/> }.into_any()
+                            }
                             SidebarView::SourceControl => {
                                 view! { <source_control::SourceControl/> }.into_any()
                             }
@@ -88,6 +159,8 @@ pub fn App() -> impl IntoView {
             <Show when=move || state.connect_open.get()>
                 <connect::ConnectDialog/>
             </Show>
+            <takeover::TakeoverDialog/>
+            <quick_open::QuickOpen/>
             <Show when=move || state.theme_picker.get()>
                 <theme_picker::ThemePicker/>
             </Show>
@@ -120,6 +193,30 @@ fn TitleBar() -> impl IntoView {
     }
 }
 
+/// Keyboard shortcuts that work over the whole window: quick open
+/// (Cmd/Ctrl+P) and content search (Cmd/Ctrl+Shift+F).
+fn install_shortcuts(state: AppState) {
+    let handle = window_event_listener(leptos::ev::keydown, move |ev: leptos::ev::KeyboardEvent| {
+        // Not while another dialog is up, nor outside a repository.
+        if state.connect_open.get_untracked()
+            || state.takeover_open.get_untracked().is_some()
+            || state.theme_picker.get_untracked()
+            || state.workspace.with_untracked(Option::is_none)
+        {
+            return;
+        }
+        let command = ev.meta_key() || ev.ctrl_key();
+        if command && !ev.shift_key() && ev.key() == "p" {
+            ev.prevent_default();
+            state.quick_open.update(|open| *open = !*open);
+        } else if command && ev.shift_key() && ev.key().eq_ignore_ascii_case("f") {
+            ev.prevent_default();
+            state.sidebar.set(SidebarView::Search);
+        }
+    });
+    on_cleanup(move || handle.remove());
+}
+
 #[component]
 fn ActivityBar() -> impl IntoView {
     let state = expect_context::<AppState>();
@@ -134,6 +231,14 @@ fn ActivityBar() -> impl IntoView {
                 on:click=select(SidebarView::Explorer)
             >
                 <i class="codicon codicon-files"></i>
+            </button>
+            <button
+                class="activity"
+                class:active=move || state.sidebar.get() == SidebarView::Search
+                title="Search"
+                on:click=select(SidebarView::Search)
+            >
+                <i class="codicon codicon-search"></i>
             </button>
             <button
                 class="activity"
@@ -262,6 +367,15 @@ fn StatusBar() -> impl IntoView {
                     >
                         <i class="codicon codicon-arrow-up"></i>
                         "unpushed in terminal"
+                    </span>
+                </Show>
+                <Show when=move || state.locked_out.get()>
+                    <span
+                        class="status-item attention"
+                        title="Another tab of this browser is editing this repository. Take it over (reload this tab and choose Use here) or edit there."
+                    >
+                        <i class="codicon codicon-lock"></i>
+                        "read-only (another tab)"
                     </span>
                 </Show>
                 <button

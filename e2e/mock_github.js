@@ -61,6 +61,16 @@ function isAncestor(ancestor, descendant) {
   refs.set('main', putCommit(putTree(files), [], 'Initial commit'));
 }
 
+// Seed repository: demo/other, branch trunk — a second repository, so tests
+// can switch between two of them through the address bar.
+{
+  const files = new Map();
+  const add = (path, content, mode = '100644') => files.set(path, { mode, sha: putBlob(content) });
+  add('README.md', '# The other repository\n');
+  add('main.py', 'print("hello from the other side")\n');
+  refs.set('trunk', putCommit(putTree(files), [], 'Initial commit'));
+}
+
 function listTree(sha) {
   const files = trees.get(sha);
   const out = [];
@@ -143,16 +153,16 @@ const server = http.createServer((req, res) => {
 
     if (path === '/user') return authed ? send(200, { login: 'tester' }) : send(401, { message: 'Requires authentication' });
 
-    const prefix = '/repos/demo/site';
-    if (!path.startsWith(prefix)) return send(404, { message: 'Not Found' });
-    const rest = path.slice(prefix.length);
+    const repo = path.match(/^\/repos\/(demo\/site|demo\/other)/);
+    if (!repo) return send(404, { message: 'Not Found' });
+    const rest = path.slice(repo[0].length);
 
     if (rest === '' && req.method === 'GET') {
       return send(200, {
-        full_name: 'demo/site',
-        default_branch: 'main',
+        full_name: repo[1],
+        default_branch: repo[1] === 'demo/other' ? 'trunk' : 'main',
         private: false,
-        html_url: `http://127.0.0.1:${PORT}/demo/site`,
+        html_url: `http://127.0.0.1:${PORT}/${repo[1]}`,
         ...(authed ? { permissions: { push: true, pull: true } } : {}),
       });
     }

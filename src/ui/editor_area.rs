@@ -2,12 +2,14 @@
 
 use ferrocode_core::changes::ChangeKind;
 use leptos::html;
+use leptos::leptos_dom::helpers::window_event_listener;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
 
 use crate::logging::now_ms;
 use crate::state::{AppState, ToastKind};
+use crate::storage;
 use crate::{actions, editor};
 
 #[component]
@@ -251,9 +253,94 @@ fn Overlay() -> impl IntoView {
     }
 }
 
+/// "just now", "5 minutes ago", "3 hours ago", "2 days ago"…
+fn since(ms: u64) -> String {
+    let seconds = (now_ms() as u64).saturating_sub(ms) / 1000;
+    let (amount, unit) = match seconds {
+        0..=59 => return "just now".to_string(),
+        60..=3_599 => (seconds / 60, "minute"),
+        3_600..=86_399 => (seconds / 3_600, "hour"),
+        86_400..=2_591_999 => (seconds / 86_400, "day"),
+        _ => (seconds / 2_592_000, "month"),
+    };
+    format!("{amount} {unit}{} ago", if amount == 1 { "" } else { "s" })
+}
+
+/// Opens a repository the welcome screen names: the address comes to name
+/// it, which is what opens it (and what Back then returns from).
+fn open_recent(id: &str) {
+    match crate::route::Route::from_id(id) {
+        Some(route) => crate::route::push(&route),
+        None => log::error!("{id} names no repository; it cannot be opened"),
+    }
+}
+
 #[component]
 fn Welcome() -> impl IntoView {
     let state = expect_context::<AppState>();
+    let recents = RwSignal::new(Vec::<storage::RecentEntry>::new());
+
+    let load = move || {
+        spawn_local(async move {
+            match storage::recent_entries().await {
+                Ok(entries) => recents.set(entries),
+                Err(error) => log::error!("could not read the recent repositories: {error}"),
+            }
+        });
+    };
+    load();
+
+    // Enter, with nothing else going on, opens the most recent repository.
+    // (Not while the "Open repository" dialog is up, and not when the key
+    // press belongs to a button — a focused row's Enter opens that row.)
+    let on_key = move |ev: leptos::ev::KeyboardEvent| {
+        if ev.key() != "Enter" || state.connect_open.get_untracked() {
+            return;
+        }
+        let on_control = ev
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::HtmlElement>().ok())
+            .is_some_and(|el| {
+                matches!(
+                    el.tag_name().as_str(),
+                    "BUTTON" | "INPUT" | "TEXTAREA" | "A" | "SUMMARY"
+                )
+            });
+        if on_control {
+            return;
+        }
+        if let Some(most_recent) = recents.get_untracked().first() {
+            open_recent(&most_recent.id);
+        }
+    };
+    let handle = window_event_listener(leptos::ev::keydown, on_key);
+    on_cleanup(move || handle.remove());
+
+    let forget = move |entry: storage::RecentEntry| {
+        if entry.changes > 0 {
+            let message = format!(
+                "{} has {} uncommitted change{} stored in this browser.\n\
+                 \n\
+                 Forgetting the repository removes them for good.",
+                entry.id,
+                entry.changes,
+                if entry.changes == 1 { "" } else { "s" },
+            );
+            let sure = web_sys::window()
+                .and_then(|window| window.confirm_with_message(&message).ok())
+                .unwrap_or(false);
+            if !sure {
+                return;
+            }
+        }
+        spawn_local(async move {
+            if let Err(error) = storage::forget_workspace(&entry.id).await {
+                log::error!("could not forget {}: {error}", entry.id);
+            }
+            load();
+        });
+    };
+
     view! {
         <div class="welcome">
             <h1>"Edit a GitHub repository in your browser"</h1>
@@ -266,6 +353,57 @@ fn Welcome() -> impl IntoView {
                 <i class="codicon codicon-repo"></i>
                 "Open a repository"
             </button>
+            <Show when=move || !recents.get().is_empty()>
+                <div class="welcome-recents">
+                    <h2>"Recent repositories"</h2>
+                    <p class="welcome-recents-hint">"Press Enter to open the most recent one."</p>
+                    <ul>
+                        {move || {
+                            recents.get().into_iter().map(|entry| {
+                                let (place, branch) = entry
+                                    .id
+                                    .split_once('@')
+                                    .map(|(place, branch)| (place.to_string(), branch.to_string()))
+                                    .unwrap_or_else(|| (entry.id.clone(), String::new()));
+                                let opened = since(entry.opened_ms);
+                                let changes = (entry.changes > 0).then(|| {
+                                    format!(
+                                        "{} uncommitted change{}",
+                                        entry.changes,
+                                        if entry.changes == 1 { "" } else { "s" },
+                                    )
+                                });
+                                let to_open = entry.clone();
+                                let to_forget = entry;
+                                view! {
+                                    <li class="recent">
+                                        <button
+                                            class="recent-open"
+                                            title={format!("Open {}", to_open.id)}
+                                            on:click=move |_| open_recent(&to_open.id)
+                                        >
+                                            <i class="codicon codicon-repo"></i>
+                                            <span class="recent-name">{place}</span>
+                                            <span class="recent-branch">{branch}</span>
+                                            <span class="recent-when">{opened}</span>
+                                            {changes.map(|label| {
+                                                view! { <span class="recent-changes">{label}</span> }
+                                            })}
+                                        </button>
+                                        <button
+                                            class="recent-forget"
+                                            title={format!("Forget {}", to_forget.id)}
+                                            on:click=move |_| forget(to_forget.clone())
+                                        >
+                                            <i class="codicon codicon-close"></i>
+                                        </button>
+                                    </li>
+                                }
+                            }).collect_view()
+                        }}
+                    </ul>
+                </div>
+            </Show>
             <ul class="welcome-points">
                 <li>"Public repositories open without signing in (read-only)."</li>
                 <li>"Add a GitHub access token to open private repositories and to commit."</li>

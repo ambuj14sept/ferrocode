@@ -27,6 +27,10 @@ extern "C" {
     pub fn set_content(path: &str, content: &str);
     pub fn close_file(path: &str);
     pub fn close_all();
+    /// Makes the editors read-only (another tab is editing) or editable again.
+    pub fn set_read_only(read_only: bool);
+    /// Moves the cursor to a line of the file shown, and shows it there.
+    pub fn reveal_line(path: &str, line: u32);
     /// Delivers change notifications that are still being debounced.
     pub fn flush();
     pub fn download_text(filename: &str, text: &str);

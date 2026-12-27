@@ -162,7 +162,7 @@ pub struct Workspace {
     pub state_dir: PathBuf,
     /// Where git fetches from and pushes to.
     pub git_url: String,
-    api_base: String,
+    pub api_base: String,
     token: Option<String>,
     record_path: PathBuf,
     earlier_reads: ReadRecord,

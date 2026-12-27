@@ -1,12 +1,17 @@
 //! Everything the app keeps in the browser.
 //!
 //! IndexedDB (database `ferrocode`) holds three stores:
-//! * `meta`    – the open workspace and the UI session (tabs, expanded folders)
+//! * `meta`    – the stored workspaces (`workspace:<owner/repo@branch>`),
+//!   their UI sessions (`session:<id>`), and the recent-repository list
 //! * `blobs`   – file contents fetched from GitHub, keyed by blob SHA
 //!   (content-addressed, so an entry can never go stale)
 //! * `working` – uncommitted changes, keyed by `<workspace id>\n<path>`
 //!
 //! The access token lives in `localStorage`.
+//!
+//! Every stored workspace is keyed by its id, so several repositories can
+//! be kept at once — one per browser tab — and uncommitted edits survive
+//! closing a tab.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -27,8 +32,19 @@ const WORKING: &str = "working";
 
 const WORKSPACE_KEY: &str = "workspace";
 const SESSION_KEY: &str = "session";
+const RECENTS_KEY: &str = "recents";
+/// How many repositories the welcome screen keeps track of.
+const RECENTS_KEPT: usize = 20;
 const TOKEN_KEY: &str = "ferrocode.token";
 const API_BASE_KEY: &str = "ferrocode.api_base";
+
+/// A repository kept in the recent list, with when it was last opened.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recent {
+    /// A workspace id: `owner/repo@branch`.
+    pub id: String,
+    pub opened_ms: u64,
+}
 
 /// The stored form of a file fetched from GitHub.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,10 +131,20 @@ async fn delete(store: &str, key: &str) -> Result<(), String> {
     Ok(())
 }
 
-// ---- workspace and session -------------------------------------------------
+// ---- workspaces and sessions ----------------------------------------------
+
+/// Every stored workspace is kept under its id, so several repositories
+/// (one per browser tab) can be stored at once.
+fn workspace_key(id: &str) -> String {
+    format!("{WORKSPACE_KEY}:{id}")
+}
+
+fn session_key(id: &str) -> String {
+    format!("{SESSION_KEY}:{id}")
+}
 
 pub async fn save_workspace(workspace: &Workspace) -> Result<(), String> {
-    let size = put(META, WORKSPACE_KEY, workspace).await?;
+    let size = put(META, &workspace_key(&workspace.id()), workspace).await?;
     log::debug!(
         "saved workspace {} ({} files, {size} bytes)",
         workspace.id(),
@@ -127,29 +153,160 @@ pub async fn save_workspace(workspace: &Workspace) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn load_workspace() -> Result<Option<Workspace>, String> {
-    get(META, WORKSPACE_KEY).await
+pub async fn load_workspace(id: &str) -> Result<Option<Workspace>, String> {
+    get(META, &workspace_key(id)).await
 }
 
-pub async fn clear_workspace() -> Result<(), String> {
-    delete(META, WORKSPACE_KEY).await?;
-    delete(META, SESSION_KEY).await?;
-    log::debug!("removed the stored workspace and session");
+/// A workspace stored for `owner/repo`, whatever branch: the newest
+/// matching entry in the recent list. For routes that name a repository
+/// but leave the branch to GitHub's default.
+pub async fn load_branchless_workspace(owner: &str, repo: &str) -> Result<Option<Workspace>, String> {
+    let prefix = format!("{owner}/{repo}@");
+    let recent = recents()
+        .await?
+        .into_iter()
+        .find(|recent| recent.id.starts_with(&prefix));
+    match recent {
+        Some(recent) => load_workspace(&recent.id).await,
+        None => Ok(None),
+    }
+}
+
+/// Removes a stored workspace, its session, its uncommitted changes and its
+/// entry in the recent list.
+pub async fn forget_workspace(id: &str) -> Result<(), String> {
+    delete(META, &workspace_key(id)).await?;
+    delete(META, &session_key(id)).await?;
+    let removed = clear_all_working(id).await?;
+    let list: Vec<Recent> = recents()
+        .await?
+        .into_iter()
+        .filter(|recent| recent.id != id)
+        .collect();
+    put(META, RECENTS_KEY, &list).await?;
+    log::info!(
+        "forgot {id} (removed {removed} stored change(s)); its files are gone from this browser"
+    );
     Ok(())
 }
 
-pub async fn save_session(session: &Session) -> Result<(), String> {
-    put(META, SESSION_KEY, session).await?;
+/// A commit switched branches: the stored session and the recent-repository
+/// entry move from `old_id` to `new_id`. The caller has already stored the
+/// workspace under its new id; the old copy is removed.
+pub async fn rename_workspace(old_id: &str, new_id: &str) -> Result<(), String> {
+    if let Some(session) = get::<Session>(META, &session_key(old_id)).await? {
+        put(META, &session_key(new_id), &session).await?;
+        delete(META, &session_key(old_id)).await?;
+    }
+    delete(META, &workspace_key(old_id)).await?;
+    let mut list = recents().await?;
+    if let Some(recent) = list.iter_mut().find(|recent| recent.id == old_id) {
+        recent.id = new_id.to_string();
+    }
+    put(META, RECENTS_KEY, &list).await?;
+    log::debug!("the stored workspace moved from {old_id} to {new_id}");
+    Ok(())
+}
+
+/// The repositories this browser has opened, newest first.
+pub async fn recents() -> Result<Vec<Recent>, String> {
+    Ok(get::<Vec<Recent>>(META, RECENTS_KEY)
+        .await?
+        .unwrap_or_default())
+}
+
+/// Marks `id` as opened now, adding it to (or moving it up in) the recent
+/// list.
+pub async fn touch_recent(id: &str) -> Result<(), String> {
+    let mut list: Vec<Recent> = recents()
+        .await?
+        .into_iter()
+        .filter(|recent| recent.id != id)
+        .chain(std::iter::once(Recent {
+            id: id.to_string(),
+            opened_ms: now_ms() as u64,
+        }))
+        .collect();
+    list.sort_by_key(|recent| std::cmp::Reverse(recent.opened_ms));
+    list.truncate(RECENTS_KEPT);
+    put(META, RECENTS_KEY, &list).await?;
+    log::trace!("{id} is now the most recently opened repository");
+    Ok(())
+}
+
+/// A recent repository as the welcome screen shows it: when it was last
+/// opened, and how many uncommitted changes are still stored here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentEntry {
+    /// A workspace id: `owner/repo@branch`.
+    pub id: String,
+    pub opened_ms: u64,
+    /// Uncommitted changes stored in this browser.
+    pub changes: usize,
+}
+
+/// The recent list, each entry with its uncommitted-change count — one scan
+/// of the stored changes, so the welcome screen fills in one go.
+pub async fn recent_entries() -> Result<Vec<RecentEntry>, String> {
+    let list = recents().await?;
+    let db = db().await?;
+    let tx = db
+        .transaction(&[WORKING], TransactionMode::ReadOnly)
+        .map_err(describe)?;
+    let entries = tx
+        .store(WORKING)
+        .map_err(describe)?
+        .scan(None, None, None, None)
+        .await
+        .map_err(describe)?;
+    // Stored changes are keyed "workspace id\npath", and a path cannot
+    // contain a newline, so the id is everything before the first one.
+    let mut counts = std::collections::HashMap::new();
+    for (key, _) in entries {
+        let Some(key) = key.as_string() else { continue };
+        let id = key.split('\n').next().unwrap_or_default();
+        *counts.entry(id.to_string()).or_default() += 1;
+    }
+    Ok(list
+        .into_iter()
+        .map(|recent| RecentEntry {
+            changes: counts.get(&recent.id).copied().unwrap_or(0),
+            id: recent.id,
+            opened_ms: recent.opened_ms,
+        })
+        .collect())
+}
+
+/// Moves the single workspace the app stored before addresses named
+/// repositories into the per-repository layout. Runs at most once.
+pub async fn migrate_stored_workspace() -> Result<(), String> {
+    let Some(old) = get::<Workspace>(META, WORKSPACE_KEY).await? else {
+        return Ok(());
+    };
+    let id = old.id();
+    put(META, &workspace_key(&id), &old).await?;
+    if let Some(session) = get::<Session>(META, SESSION_KEY).await? {
+        put(META, &session_key(&id), &session).await?;
+    }
+    delete(META, WORKSPACE_KEY).await?;
+    delete(META, SESSION_KEY).await?;
+    touch_recent(&id).await?;
+    log::info!("moved the stored workspace to the per-repository layout: {id}");
+    Ok(())
+}
+
+pub async fn save_session(workspace_id: &str, session: &Session) -> Result<(), String> {
+    put(META, &session_key(workspace_id), session).await?;
     log::trace!(
-        "saved session ({} tabs, {} expanded folders)",
+        "saved the session for {workspace_id} ({} tabs, {} expanded folders)",
         session.tabs.len(),
         session.expanded.len()
     );
     Ok(())
 }
 
-pub async fn load_session() -> Result<Option<Session>, String> {
-    get(META, SESSION_KEY).await
+pub async fn load_session(workspace_id: &str) -> Result<Option<Session>, String> {
+    get(META, &session_key(workspace_id)).await
 }
 
 // ---- blob cache ------------------------------------------------------------
@@ -242,6 +399,38 @@ pub async fn clear_working(workspace_id: &str, paths: &[String]) -> Result<(), S
         paths.len()
     );
     Ok(())
+}
+
+/// Removes every stored change of one workspace, whatever the paths.
+/// Returns how many were removed.
+/// Clears every stored uncommitted change of one workspace, returning how
+/// many were removed.
+async fn clear_all_working(workspace_id: &str) -> Result<usize, String> {
+    let db = db().await?;
+    let tx = db
+        .transaction(&[WORKING], TransactionMode::ReadWrite)
+        .map_err(describe)?;
+    let store = tx.store(WORKING).map_err(describe)?;
+    let entries = store
+        .scan(None, None, None, None)
+        .await
+        .map_err(describe)?;
+    let prefix = format!("{workspace_id}\n");
+    let mut removed = 0;
+    for (key, _) in entries {
+        let Some(key) = key.as_string() else {
+            continue;
+        };
+        if key.starts_with(&prefix) {
+            store
+                .delete(JsValue::from_str(&key))
+                .await
+                .map_err(describe)?;
+            removed += 1;
+        }
+    }
+    tx.done().await.map_err(describe)?;
+    Ok(removed)
 }
 
 // ---- token and settings (localStorage) --------------------------------------

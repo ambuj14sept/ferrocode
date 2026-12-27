@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ferrocode_core::protocol::{Artifact, ClientMsg, FileChange, Identity, ServerMsg, TreeFile};
+use ferrocode_core::protocol::{
+    Artifact, ClientMsg, FileChange, Identity, ServerMsg, TermTarget, TreeFile, PROTOCOL_VERSION,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
@@ -75,9 +77,16 @@ impl Drop for Helper {
             std::thread::sleep(Duration::from_millis(50));
         }
         let _ = self.child.kill();
-        let _ = Command::new("/sbin/umount")
-            .arg(self.root.join("mnt/site"))
-            .output();
+        // The sessions unmount on SIGTERM; this is only the fallback for a
+        // test that panicked first. Force, because a shell may still be
+        // sitting in the folder. (Reading the mounted folders to find out
+        // what is there could hang, so the paths are named, not walked.)
+        for folder in ["mnt/demo/site", "mnt/someone/other", "mnt/demo/other"] {
+            let _ = Command::new("/usr/sbin/diskutil")
+                .args(["unmount", "force"])
+                .arg(self.root.join(folder))
+                .output();
+        }
         if std::thread::panicking() {
             if let Ok(log) = std::fs::read_to_string(self.root.join("helper.log")) {
                 eprintln!("---- helper log ----\n{log}");
@@ -88,7 +97,18 @@ impl Drop for Helper {
 }
 
 async fn start() -> Helper {
-    let root = std::env::temp_dir().join(format!("ferrocode-serve-test-{}", std::process::id()));
+    start_with(&[]).await
+}
+
+/// Starts the helper with extra arguments (such as a short idle time).
+async fn start_with(extra: &[&str]) -> Helper {
+    // One directory per test: they run in parallel in one process.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "ferrocode-serve-test-{}-{run}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&root);
     let origin = root.join("origin");
     std::fs::create_dir_all(origin.join("src")).unwrap();
@@ -126,6 +146,7 @@ async fn start() -> Helper {
         .arg(root.join("cache"))
         .arg("--mount-root")
         .arg(root.join("mnt"))
+        .args(extra)
         // A plain shell, whatever the person running the tests uses.
         .env("SHELL", "/bin/sh")
         .stdin(Stdio::null())
@@ -199,7 +220,14 @@ impl Editor {
         };
         editor
             .wait_for("the welcome", |message, _| {
-                matches!(message, ServerMsg::Welcome { protocol: 1, .. }).then_some(())
+                matches!(
+                    message,
+                    ServerMsg::Welcome {
+                        protocol: PROTOCOL_VERSION,
+                        ..
+                    }
+                )
+                .then_some(())
             })
             .await;
         editor
@@ -272,10 +300,49 @@ impl Editor {
         head: &str,
         changes: Vec<FileChange>,
     ) -> (String, String) {
+        self.open_repo("demo", "site", "main", origin, head, changes, false)
+            .await
+    }
+
+    /// Opens any repository the way the editor does; `force` switches a
+    /// folder that is already mounted on another branch of the same
+    /// repository (what `BranchInUse` asks about).
+    async fn open_repo(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        origin: &Path,
+        head: &str,
+        changes: Vec<FileChange>,
+        force: bool,
+    ) -> (String, String) {
+        self.send_open(owner, repo, branch, origin, head, changes, force)
+            .await;
+        self.wait_for("the folder", |message, _| match message {
+            ServerMsg::Opened {
+                folder, head_sha, ..
+            } => Some((folder.clone(), head_sha.clone())),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Sends an open without waiting for what comes of it.
+    async fn send_open(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        origin: &Path,
+        head: &str,
+        changes: Vec<FileChange>,
+        force: bool,
+    ) {
         self.send(ClientMsg::Open {
-            owner: "demo".into(),
-            repo: "site".into(),
-            branch: "main".into(),
+            owner: owner.into(),
+            repo: repo.into(),
+            branch: branch.into(),
             head_sha: head.to_string(),
             git_url: format!("file://{}", origin.display()),
             api_base: "http://127.0.0.1:1".into(),
@@ -286,22 +353,21 @@ impl Editor {
             }),
             tree: tree(origin),
             changes,
+            force,
         })
         .await;
-        self.wait_for("the folder", |message, _| match message {
-            ServerMsg::Opened {
-                folder, head_sha, ..
-            } => Some((folder.clone(), head_sha.clone())),
-            _ => None,
-        })
-        .await
     }
 
     /// Shows the folder's terminal as this editor's terminal `id`.
     async fn open_terminal(&mut self, id: u32) {
+        self.show(id, TermTarget::First).await;
+    }
+
+    async fn show(&mut self, id: u32, target: TermTarget) {
         self.term = id;
         self.send(ClientMsg::TermOpen {
             id,
+            target,
             cols: 200,
             rows: 50,
         })
@@ -339,6 +405,27 @@ impl Editor {
         })
         .await;
     }
+
+    /// Everything besides logs, terminal output and pongs that arrives
+    /// within `how_long` — for checking that an editor was sent nothing.
+    async fn quiet_for(&mut self, how_long: Duration) -> Vec<ServerMsg> {
+        let deadline = tokio::time::Instant::now() + how_long;
+        let mut heard = Vec::new();
+        loop {
+            let Ok(frame) = tokio::time::timeout_at(deadline, self.socket.next()).await else {
+                return heard;
+            };
+            let Some(Ok(Message::Text(text))) = frame else { continue };
+            let Ok(message) = serde_json::from_str::<ServerMsg>(&text) else { continue };
+            if matches!(
+                message,
+                ServerMsg::Log { .. } | ServerMsg::TermOutput { .. } | ServerMsg::Pong
+            ) {
+                continue;
+            }
+            heard.push(message);
+        }
+    }
 }
 
 fn unbase64(text: &str) -> Vec<u8> {
@@ -364,7 +451,7 @@ fn unbase64(text: &str) -> Vec<u8> {
 async fn the_editor_drives_a_folder_a_terminal_git_and_builds() {
     let helper = start().await;
     let origin = helper.root.join("origin");
-    let folder = helper.root.join("mnt/site");
+    let folder = helper.root.join("mnt/demo/site");
     let url = format!("ws://127.0.0.1:{}/ws", helper.port);
 
     // ---- who may connect ----------------------------------------------------------
@@ -611,7 +698,12 @@ async fn the_editor_drives_a_folder_a_terminal_git_and_builds() {
         .await;
 
     // ---- a new shell on request -------------------------------------------------------------------------
-    editor.send(ClientMsg::TermClose { id: 1 }).await;
+    editor
+        .send(ClientMsg::TermClose {
+            id: 1,
+            force: false,
+        })
+        .await;
     other.shell_ended(5).await;
     editor.open_terminal(2).await;
     let out = editor.run("echo \"kept=[$KEPT]\"").await;
@@ -680,7 +772,7 @@ async fn the_editor_drives_a_folder_a_terminal_git_and_builds() {
     );
 
     // ---- close ---------------------------------------------------------------------------------------
-    editor.send(ClientMsg::Close).await;
+    editor.send(ClientMsg::Close { force: false }).await;
     editor
         .wait_for("the folder to close", |message, _| {
             matches!(message, ServerMsg::Closed { .. }).then_some(())
@@ -695,4 +787,551 @@ async fn the_editor_drives_a_folder_a_terminal_git_and_builds() {
         assert!(Instant::now() < deadline, "the folder was not unmounted");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[tokio::test]
+async fn switching_from_orbity_to_splitproxy_detaches_streams_and_preserves_shells() {
+    let helper = start().await;
+    let orbity = helper.root.join("origin");
+    let split = make_origin(&helper.root, "split-origin", "# Splitproxy\n");
+    let rev = |path: &Path| git(path, &["rev-parse", "HEAD"]).trim().to_string();
+    let mut a = Editor::connect(&helper).await;
+    let mut b = Editor::connect(&helper).await;
+    for page in [&mut a, &mut b] {
+        page.open_repo(
+            "demo",
+            "orbity",
+            "main",
+            &orbity,
+            &rev(&orbity),
+            vec![],
+            false,
+        )
+        .await;
+    }
+    a.open_terminal(1).await;
+    let first = a
+        .wait_for("Orbity shell", |m, _| match m {
+            ServerMsg::TermAttached { id: 1, shell } => Some(*shell),
+            _ => None,
+        })
+        .await;
+    assert!(a.run("WHERE=orbity; pwd").await.contains("mnt/demo/orbity"));
+    a.show(2, TermTarget::New).await;
+    let second = b
+        .wait_for("both terminals", |m, _| match m {
+            ServerMsg::Terminals { shells } if shells.len() == 2 && shells[0] == first => {
+                Some(shells[1])
+            }
+            _ => None,
+        })
+        .await;
+    assert_ne!(first, second);
+    assert!(a
+        .run("echo \"var=[$WHERE]\"; WHERE=second")
+        .await
+        .contains("var=[]"));
+    b.show(1, TermTarget::Join(first)).await;
+    assert!(b
+        .run("echo \"var=[$WHERE]\"")
+        .await
+        .contains("var=[orbity]"));
+    a.open_repo(
+        "demo",
+        "splitproxy",
+        "main",
+        &split,
+        &rev(&split),
+        vec![],
+        false,
+    )
+    .await;
+    // Stale input and kill from the old view must do nothing.
+    a.type_in("WHERE=wrong\n").await;
+    a.send(ClientMsg::TermClose { id: 2, force: true }).await;
+    a.open_terminal(3).await;
+    let here = a.run("pwd; echo \"var=[$WHERE]\"").await;
+    assert!(
+        here.contains("mnt/demo/splitproxy") && here.contains("var=[]"),
+        "{here}"
+    );
+    b.show(2, TermTarget::Join(second)).await;
+    assert!(b
+        .run("echo \"var=[$WHERE]\"")
+        .await
+        .contains("var=[second]"));
+    a.open_repo(
+        "demo",
+        "orbity",
+        "main",
+        &orbity,
+        &rev(&orbity),
+        vec![],
+        false,
+    )
+    .await;
+    a.show(4, TermTarget::Join(second)).await;
+    assert!(a
+        .run("echo \"var=[$WHERE]\"")
+        .await
+        .contains("var=[second]"));
+    a.send(ClientMsg::TermClose {
+        id: 4,
+        force: false,
+    })
+    .await;
+    a.shell_ended(4).await;
+    b.shell_ended(2).await;
+    b.show(3, TermTarget::Join(first)).await;
+    assert!(b
+        .run("echo \"var=[$WHERE]\"")
+        .await
+        .contains("var=[orbity]"));
+}
+
+/// A second repository to mount alongside the first, standing in for
+/// another one on GitHub.
+fn make_origin(root: &Path, name: &str, readme: &str) -> PathBuf {
+    let origin = root.join(name);
+    std::fs::create_dir_all(&origin).unwrap();
+    std::fs::write(origin.join("README.md"), readme).unwrap();
+    git(&origin, &["init", "--quiet", "--initial-branch=main"]);
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    git(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    git(&origin, &["config", "receive.denyCurrentBranch", "ignore"]);
+    git(&origin, &["add", "-A"]);
+    git(&origin, &["commit", "--quiet", "-m", "first"]);
+    origin
+}
+
+#[tokio::test]
+async fn several_repositories_are_mounted_at_once_each_with_its_own_folder_and_shell() {
+    let helper = start().await;
+    let site = helper.root.join("origin");
+    let other = make_origin(&helper.root, "other-origin", "# The other one\n");
+
+    // Two editors, as two browser tabs: each opens a different repository.
+    let mut first = Editor::connect(&helper).await;
+    let mut second = Editor::connect(&helper).await;
+    let site_head = git(&site, &["rev-parse", "HEAD"]).trim().to_string();
+    let other_head = git(&other, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let (folder, _) = first
+        .open_repo("demo", "site", "main", &site, &site_head, vec![], false)
+        .await;
+    // (macOS's /var is a symlink to /private/var; the helper names the
+    // folder by its real path.)
+    let shown = |path: std::path::PathBuf| path.canonicalize().unwrap().display().to_string();
+    assert_eq!(
+        folder,
+        shown(helper.root.join("mnt/demo/site")),
+        "one folder per repository, under its owner's name"
+    );
+    let (other_folder, _) = second
+        .open_repo("someone", "other", "main", &other, &other_head, vec![], false)
+        .await;
+    assert_eq!(
+        other_folder,
+        shown(helper.root.join("mnt/someone/other")),
+        "the first repository stayed mounted"
+    );
+
+    // Each folder shows its own repository's files.
+    assert!(std::fs::read_to_string(helper.root.join("mnt/demo/site/README.md"))
+        .unwrap()
+        .starts_with("# Demo"));
+    assert!(std::fs::read_to_string(helper.root.join("mnt/someone/other/README.md"))
+        .unwrap()
+        .starts_with("# The other one"));
+
+    // Each folder has its own shell, working in its own folder.
+    first.open_terminal(1).await;
+    second.open_terminal(1).await;
+    let where_first = first.run("pwd").await;
+    assert!(
+        where_first.contains("mnt/demo/site"),
+        "the first shell works in its own folder: {where_first:?}"
+    );
+    let where_second = second.run("pwd").await;
+    assert!(
+        where_second.contains("mnt/someone/other"),
+        "the second shell works in its own folder: {where_second:?}"
+    );
+
+    // What happens in one repository does not reach the editor of another.
+    first
+        .send(ClientMsg::Edit {
+            path: "README.md".into(),
+            content: Some("# Demo, edited\n".into()),
+        })
+        .await;
+    let overheard = second.quiet_for(Duration::from_millis(1000)).await;
+    assert!(
+        overheard.is_empty(),
+        "the editor of the other repository was sent: {overheard:?}"
+    );
+}
+
+#[tokio::test]
+async fn another_branch_of_the_same_repository_asks_before_the_folder_is_switched() {
+    let helper = start().await;
+    let origin = helper.root.join("origin");
+    // A second branch, one commit ahead, to move the folder to.
+    let main_head = git(&origin, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&origin, &["branch", "feature"]);
+    git(&origin, &["checkout", "--quiet", "feature"]);
+    std::fs::write(origin.join("src/feature.rs"), b"pub fn here() {}\n").unwrap();
+    git(&origin, &["add", "-A"]);
+    git(&origin, &["commit", "--quiet", "-m", "feature work"]);
+    let feature_head = git(&origin, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&origin, &["checkout", "--quiet", "main"]);
+    assert_ne!(main_head, feature_head);
+
+    let mut editor = Editor::connect(&helper).await;
+    let (folder, _) = editor.open(&origin, &main_head, vec![]).await;
+
+    // The same repository on another branch is not just switched: the
+    // editor is told which branch the folder is on, and asked.
+    editor
+        .send_open("demo", "site", "feature", &origin, &feature_head, vec![], false)
+        .await;
+    let (mounted_branch, mounted_folder) = editor
+        .wait_for("the branch in use", |message, _| match message {
+            ServerMsg::BranchInUse { branch, folder, .. } => {
+                Some((branch.clone(), folder.clone()))
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(mounted_branch, "main", "the folder is still on main");
+    assert_eq!(mounted_folder, folder);
+    assert!(
+        !Path::new(&folder).join("src/feature.rs").exists(),
+        "the folder was not switched yet"
+    );
+
+    // Sent again with force — the editor asked and whoever is looking said
+    // yes — the folder moves to the branch.
+    editor
+        .send_open("demo", "site", "feature", &origin, &feature_head, vec![], true)
+        .await;
+    let (switched_folder, switched_head) = editor
+        .wait_for("the switched folder", |message, _| match message {
+            ServerMsg::Opened { folder, head_sha, .. } => {
+                Some((folder.clone(), head_sha.clone()))
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(switched_folder, folder, "the same folder, another branch");
+    assert_eq!(switched_head, feature_head);
+    assert!(
+        std::fs::read_to_string(Path::new(&folder).join("src/feature.rs"))
+            .unwrap()
+            .contains("here"),
+        "the folder now shows the branch's files"
+    );
+}
+
+/// True while the folder is still mounted (it is empty once it is not).
+fn mounted(folder: &Path) -> bool {
+    std::fs::read_dir(folder)
+        .map(|mut dir| dir.next().is_some())
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn ending_a_shell_or_folder_with_a_command_running_in_it_asks_first() {
+    let helper = start().await;
+    let origin = helper.root.join("origin");
+    let head = git(&origin, &["rev-parse", "HEAD"]).trim().to_string();
+    let mut editor = Editor::connect(&helper).await;
+    let (folder, _) = editor.open(&origin, &head, vec![]).await;
+    editor.open_terminal(1).await;
+    editor
+        .wait_for("the shell", |_, screen| {
+            screen.contains("ferro store").then_some(())
+        })
+        .await;
+
+    // A command that runs a while, typed without waiting for it to finish.
+    editor.type_in("sleep 30\n").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Closing the terminal is refused, naming the command.
+    editor
+        .send(ClientMsg::TermClose {
+            id: 1,
+            force: false,
+        })
+        .await;
+    let command = editor
+        .wait_for("the busy terminal", |message, _| match message {
+            ServerMsg::TermBusy { command, .. } => Some(command.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(command, "sleep", "the running command is named");
+
+    // Sent again with force — whoever was looking said to — it ends.
+    editor
+        .send(ClientMsg::TermClose { id: 1, force: true })
+        .await;
+    editor.shell_ended(1).await;
+
+    // The same when the whole repository is closed.
+    editor.open_terminal(2).await;
+    editor
+        .wait_for("the new shell", |_, screen| {
+            screen.contains("ferro store").then_some(())
+        })
+        .await;
+    editor.type_in("sleep 30\n").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    editor.send(ClientMsg::Close { force: false }).await;
+    let command = editor
+        .wait_for("the busy folder", |message, _| match message {
+            ServerMsg::FolderBusy { command, .. } => Some(command.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(command, "sleep");
+    // Declined (the editor does not send force): the folder stays.
+    let overheard = editor.quiet_for(Duration::from_millis(800)).await;
+    assert!(
+        overheard.is_empty(),
+        "nothing else was sent while the folder stayed: {overheard:?}"
+    );
+    assert!(mounted(Path::new(&folder)), "the folder is still mounted");
+
+    // Confirmed: the command ends with the folder.
+    editor.send(ClientMsg::Close { force: true }).await;
+    editor
+        .wait_for("the folder to close", |message, _| {
+            matches!(message, ServerMsg::Closed { .. }).then_some(())
+        })
+        .await;
+    editor.shell_ended(2).await;
+}
+
+#[tokio::test]
+async fn an_idle_folder_with_no_tab_and_no_command_unmounts_after_a_while() {
+    // A short idle time, so the test need not wait minutes.
+    let helper = start_with(&["--idle-unmount-secs", "2"]).await;
+    let origin = helper.root.join("origin");
+    let head = git(&origin, &["rev-parse", "HEAD"]).trim().to_string();
+    let folder = helper.root.join("mnt/demo/site");
+
+    // A shell with nothing running in it does not keep the folder once the
+    // tab is gone.
+    let mut editor = Editor::connect(&helper).await;
+    editor.open(&origin, &head, vec![]).await;
+    editor.open_terminal(1).await;
+    editor
+        .wait_for("the shell", |_, screen| {
+            screen.contains("ferro store").then_some(())
+        })
+        .await;
+    drop(editor); // the tab goes away
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while mounted(&folder) {
+        assert!(
+            Instant::now() < deadline,
+            "the idle folder was not unmounted"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // A command running in the shell does keep it.
+    let mut editor = Editor::connect(&helper).await;
+    editor.open(&origin, &head, vec![]).await;
+    editor.open_terminal(1).await;
+    editor
+        .wait_for("the shell", |_, screen| {
+            screen.contains("ferro store").then_some(())
+        })
+        .await;
+    editor.type_in("sleep 8\n").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(editor); // the tab goes away, the command keeps running
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        mounted(&folder),
+        "a folder with a command running in it stays mounted"
+    );
+}
+
+/// The editor's search runs in the helper's folder: results stream back
+/// file by file, and a last message says it is over.
+#[tokio::test]
+async fn the_editors_search_runs_in_the_folder_and_reports_what_it_found() {
+    let helper = start().await;
+    let origin = helper.root.join("origin");
+    let head = git(&origin, &["rev-parse", "HEAD"]).trim().to_string();
+    let mut editor = Editor::connect(&helper).await;
+    editor.open(&origin, &head, vec![]).await;
+
+    // A file only the folder has — as one made by a terminal command — so
+    // the search is seen to read the folder, not the tree the editor sent.
+    editor
+        .send(ClientMsg::Edit {
+            path: "notes.txt".into(),
+            content: Some("hello from the folder\nHELLO again\n".into()),
+        })
+        .await;
+
+    // Case-insensitive by default.
+    editor
+        .send(ClientMsg::Search {
+            id: 1,
+            query: "hello".into(),
+            case_sensitive: false,
+            whole_word: false,
+        })
+        .await;
+    let (files, truncated) = editor
+        .wait_for("the search to finish", |message, _| match message {
+            ServerMsg::SearchDone {
+                id, files, truncated,
+            } if *id == 1 => Some((*files, *truncated)),
+            _ => None,
+        })
+        .await;
+    assert!(!truncated);
+    assert_eq!(files, 5, "every file of the folder was looked at");
+    let first = editor
+        .wait_for("the first result", |message, _| match message {
+            ServerMsg::SearchResults { id, path, matches } if *id == 1 => {
+                Some((path.clone(), matches.clone()))
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(first.0, "notes.txt");
+    assert_eq!(first.1.len(), 2);
+    assert_eq!(first.1[0].line, 1);
+    assert_eq!(first.1[1].line, 2);
+    let second = editor
+        .wait_for("the second result", |message, _| match message {
+            ServerMsg::SearchResults { id, path, matches } if *id == 1 => {
+                Some((path.clone(), matches.clone()))
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(second.0, "src/main.rs");
+    assert_eq!(second.1.len(), 1);
+    assert_eq!(second.1[0].line, 2);
+
+    // Case-sensitive: only the upper-case one.
+    editor
+        .send(ClientMsg::Search {
+            id: 2,
+            query: "HELLO".into(),
+            case_sensitive: true,
+            whole_word: false,
+        })
+        .await;
+    editor
+        .wait_for("the second search to finish", |message, _| match message {
+            ServerMsg::SearchDone { id, .. } if *id == 2 => Some(()),
+            _ => None,
+        })
+        .await;
+    let only = editor
+        .wait_for("the case-sensitive result", |message, _| match message {
+            ServerMsg::SearchResults { id, path, matches } if *id == 2 => {
+                Some((path.clone(), matches.clone()))
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(only.0, "notes.txt");
+    assert_eq!(only.1.len(), 1);
+    assert_eq!(only.1[0].line, 2);
+}
+
+/// Builds reach only the editors of the repository they were built from:
+/// another repository's editor neither hears about them, nor sees them
+/// listed, nor may delete or publish them.
+#[tokio::test]
+async fn builds_reach_only_the_editors_of_the_repository_they_came_from() {
+    let helper = start().await;
+    let site = helper.root.join("origin");
+    let other = make_origin(&helper.root, "other-origin", "# The other one\n");
+
+    let mut first = Editor::connect(&helper).await;
+    let mut second = Editor::connect(&helper).await;
+    let site_head = git(&site, &["rev-parse", "HEAD"]).trim().to_string();
+    let other_head = git(&other, &["rev-parse", "HEAD"]).trim().to_string();
+    first
+        .open_repo("demo", "site", "main", &site, &site_head, vec![], false)
+        .await;
+    second
+        .open_repo("someone", "other", "main", &other, &other_head, vec![], false)
+        .await;
+
+    // A build made in the first repository's terminal.
+    first.open_terminal(1).await;
+    first
+        .wait_for("the shell", |_, screen| {
+            screen.contains("ferro store").then_some(())
+        })
+        .await;
+    let out = first
+        .run("printf '#!/bin/sh\\necho built\\n' > \"$CARGO_TARGET_DIR/tool\" && ferro store \"$CARGO_TARGET_DIR/tool\"")
+        .await;
+    assert!(out.contains("stored tool (script,"), "{out}");
+    let id = first
+        .wait_for("the build to be listed", |message, _| match message {
+            ServerMsg::Artifacts { items } if items.len() == 1 => Some(items[0].id.clone()),
+            _ => None,
+        })
+        .await;
+
+    // The other repository's editor hears nothing of it.
+    let overheard = second.quiet_for(Duration::from_millis(800)).await;
+    assert!(
+        overheard.is_empty(),
+        "the other repository's editor was sent: {overheard:?}"
+    );
+
+    // Its own list does not contain the build.
+    second.send(ClientMsg::ArtifactsList).await;
+    let listed = second
+        .wait_for("its list of builds", |message, _| match message {
+            ServerMsg::Artifacts { items } => Some(items.is_empty()),
+            _ => None,
+        })
+        .await;
+    assert!(listed, "another repository's builds are not listed");
+
+    // It may not delete the build…
+    second.send(ClientMsg::ArtifactDelete { id: id.clone() }).await;
+    second
+        .wait_for("the deletion to be refused", |message, _| match message {
+            ServerMsg::Failed { what, .. } if what.contains("deleting") => Some(()),
+            _ => None,
+        })
+        .await;
+
+    // …nor publish it.
+    second.send(ClientMsg::ArtifactPublish { id }).await;
+    second
+        .wait_for("the publishing to be refused", |message, _| match message {
+            ServerMsg::Failed { what, .. } if what.contains("publishing") => Some(()),
+            _ => None,
+        })
+        .await;
+
+    // For the editor of the repository it came from, the build is still
+    // there.
+    first.send(ClientMsg::ArtifactsList).await;
+    let count = first
+        .wait_for("the first editor's list", |message, _| match message {
+            ServerMsg::Artifacts { items } => Some(items.len()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(count, 1, "the build is still listed for its own repository");
 }

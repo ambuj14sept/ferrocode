@@ -27,6 +27,9 @@ let theme = null;
 
 let currentPath = null;
 let suppressChanges = false;
+// True while another tab of this browser is editing the open repository:
+// every editor is switched to read-only (src/tabs.rs).
+let appReadOnly = false;
 let onChange = () => {};
 let onCursor = () => {};
 
@@ -220,7 +223,7 @@ export function show_diff(path, original, deleted) {
     modified = diffDeletedModel;
   }
   diffEditor.setModel({ original: diffOriginal, modified });
-  diffEditor.getModifiedEditor().updateOptions({ readOnly: modified === diffDeletedModel });
+  diffEditor.getModifiedEditor().updateOptions({ readOnly: appReadOnly || modified === diffDeletedModel });
   currentPath = path;
   return diffOriginal.getLanguageId();
 }
@@ -259,6 +262,26 @@ export function close_all() {
   disposeDiffModels();
   if (editor) editor.setModel(null);
   currentPath = null;
+}
+
+/** Makes the editors read-only (another tab is editing this repository). */
+export function set_read_only(readOnly) {
+  appReadOnly = !!readOnly;
+  if (editor) editor.updateOptions({ readOnly: appReadOnly });
+  if (diffEditor) {
+    diffEditor
+      .getModifiedEditor()
+      .updateOptions({ readOnly: appReadOnly || diffDeletedModel !== null });
+  }
+}
+
+/** Moves the cursor to a line of the file shown, and shows it there. */
+export function reveal_line(path, line) {
+  if (!editor || currentPath !== path) return;
+  const number = Math.max(1, line);
+  editor.setPosition({ lineNumber: number, column: 1 });
+  editor.revealLineInCenter(number);
+  editor.focus();
 }
 
 /** Saves `text` as a file through the browser's download mechanism. */

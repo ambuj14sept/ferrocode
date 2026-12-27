@@ -1,7 +1,8 @@
 //! The panel under the editor: Output (the log), Terminal and Builds.
 
 use ferrocode_core::git;
-use ferrocode_core::protocol::Artifact;
+use ferrocode_core::protocol::{Artifact, TermTarget};
+use ferrocode_core::terminal_view::{CloseAction, TerminalView};
 use leptos::html;
 use leptos::prelude::*;
 
@@ -81,22 +82,28 @@ fn TerminalPanel() -> impl IntoView {
     };
     let visible = move || state.panel_open.get() && state.panel_tab.get() == PanelTab::Terminal;
 
-    // Start a shell the first time the terminal is looked at, and again
-    // whenever there is none (after a restart or a reconnection).
     Effect::new(move |_| {
-        let wanted = visible() && attached() && state.term_id.with(Option::is_none);
-        if wanted {
+        if visible() && attached() && matches!(state.terminal.get(), TerminalView::Requested(_)) {
             if let Some(host) = host.get() {
                 helper::show_terminal(state, host.into());
             }
         }
     });
     Effect::new(move |_| {
-        if visible() && state.term_id.with(Option::is_some) {
+        if visible() && matches!(state.terminal.get(), TerminalView::Live { .. }) {
             request_animation_frame(move || helper::focus_terminal(state));
         }
     });
 
+    let pending = move || state.terminal.get().pending();
+    let can_close = move || {
+        matches!(
+            state.terminal.get(),
+            TerminalView::Live { .. } | TerminalView::Exited(_)
+        )
+    };
+    let empty = move || state.terminal.get() == TerminalView::Empty;
+    let new_shell = move |_| helper::select_terminal(state, TermTarget::New);
     let summary = move || match state.helper.get() {
         HelperStatus::NotPaired => "Not connected to a helper".to_string(),
         HelperStatus::Offline => "The helper is not running".to_string(),
@@ -197,22 +204,75 @@ fn TerminalPanel() -> impl IntoView {
         <div class="terminal-panel">
             <div class="terminal-toolbar">
                 <i class="codicon codicon-terminal"></i>
-                <span class="terminal-where" title="Where the repository is mounted on this computer">
-                    {summary}
+                <span class="terminal-where" title=summary>
+                    <bdi dir="ltr">{summary}</bdi>
                 </span>
                 <span class="status-spacer"></span>
                 <Show when=attached>
+                    <select
+                        class="terminal-select"
+                        title="Switch terminal in this repository"
+                        aria-label="Switch terminal"
+                        disabled=pending
+                        on:change=move |ev| {
+                            if let Ok(number) = event_target_value(&ev).parse::<u64>() {
+                                helper::select_terminal(state, TermTarget::Join(number));
+                            }
+                        }
+                    >
+                        <option value="" disabled=true prop:selected=move || state.terminal.get().shell().is_none()>
+                            {move || match state.terminal.get() {
+                                TerminalView::Exited(_) => "Exited",
+                                TerminalView::Empty => "Select terminal",
+                                _ => "Starting…",
+                            }}
+                        </option>
+                        <For
+                            each=move || state.shells.get()
+                            key=|number| *number
+                            children=move |number| view! {
+                                <option
+                                    value=number.to_string()
+                                    prop:selected=move || state.terminal.get().shell() == Some(number)
+                                >
+                                    {format!("Terminal {number}")}
+                                </option>
+                            }
+                        />
+                    </select>
+                    <button class="icon-btn terminal-new" title="New terminal" aria-label="New terminal"
+                        disabled=pending on:click=new_shell>
+                        <i class="codicon codicon-add"></i>
+                    </button>
                     <button
                         class="icon-btn"
                         title="End this shell and start a new one"
-                        on:click=move |_| helper::restart_terminal(state)
+                        aria-label="Restart terminal"
+                        disabled=move || !can_close()
+                        on:click=move |_| helper::close_terminal(state, CloseAction::Restart)
                     >
                         <i class="codicon codicon-debug-restart"></i>
+                    </button>
+                    <button class="icon-btn terminal-kill"
+                        title="Kill this terminal in all connected browsers" aria-label="Kill terminal"
+                        disabled=move || !can_close()
+                        on:click=move |_| helper::close_terminal(state, CloseAction::Kill)>
+                        <i class="codicon codicon-trash"></i>
                     </button>
                 </Show>
             </div>
             {help}
-            <div class="terminal-host" class:hidden=move || !attached() node_ref=host></div>
+            <Show when=move || attached() && empty()>
+                <div class="terminal-empty">
+                    <span>{move || if state.shells.with(Vec::is_empty) {
+                        "No running terminals."
+                    } else {
+                        "Select a running terminal above or start a new one."
+                    }}</span>
+                    <button class="btn" on:click=new_shell>"New terminal"</button>
+                </div>
+            </Show>
+            <div class="terminal-host" class:hidden=move || !attached() || empty() node_ref=host></div>
         </div>
     }
 }

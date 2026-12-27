@@ -77,7 +77,12 @@ pub fn Explorer() -> impl IntoView {
                 {repo_name}
             </span>
             <span class="panel-actions">
-                <button class="icon-btn" title="New file" on:click=start_creating>
+                <button
+                    class="icon-btn"
+                    title="New file"
+                    disabled=move || state.locked_out.get()
+                    on:click=start_creating
+                >
                     <i class="codicon codicon-new-file"></i>
                 </button>
                 <button

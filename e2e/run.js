@@ -41,10 +41,16 @@ const externalPush = async (body) =>
     try {
       await fetch(`${API}/__test/state`);
       break;
-    } catch (error) {
+    } catch {
       if (attempt > 50) throw new Error('the mock GitHub API did not start');
       await sleep(100);
     }
+  }
+
+  // A stale mock on this port answers the probe while ours dies silently
+  // (its output is ignored); refuse to run against the wrong repository.
+  if (mock.exitCode !== null) {
+    throw new Error(`another mock GitHub API is already on port ${MOCK_PORT}; stop it first`);
   }
 
   const browser = await puppeteer.launch({

@@ -102,6 +102,16 @@ impl Output {
         self.state.lock().unwrap().ended.is_some()
     }
 
+    /// Observe the end without copying output or needing an attached page.
+    pub async fn wait_for_end(&self) {
+        let mut changes = self.changed.subscribe();
+        while !self.has_ended() {
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
     /// Follows the output from the oldest part that is still kept.
     pub fn follow(self: &Arc<Self>) -> Follower {
         Follower {
@@ -177,6 +187,10 @@ pub struct Terminal {
     /// Set once the shell has ended and the system has let go of its process
     /// id, which may belong to some other program from then on.
     gone: Arc<AtomicBool>,
+    /// The shell's own process id and name, to tell a command running in
+    /// the terminal (see [`Terminal::running_command`]).
+    shell_pid: Option<u32>,
+    shell_name: String,
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {
@@ -312,6 +326,8 @@ impl Terminal {
             master: Mutex::new(pair.master),
             killer: Mutex::new(killer),
             gone,
+            shell_pid: pid,
+            shell_name: basename(&shell),
         })
     }
 
@@ -334,6 +350,77 @@ impl Terminal {
             let _ = self.killer.lock().unwrap().kill();
         }
     }
+
+    /// The command running in this terminal, if one is: a child of the
+    /// shell, or a program the shell has become (`exec`), named by its
+    /// program. A command left running in the background counts too: it
+    /// also ends when the shell does.
+    pub fn running_command(&self) -> Option<String> {
+        let pid = self.shell_pid?;
+        if self.gone.load(Ordering::SeqCst) {
+            return None;
+        }
+        let Some(processes) = process_list() else {
+            // When ps is unavailable, the PTY can still report that another
+            // process group owns the foreground. Ask before hanging it up.
+            #[cfg(unix)]
+            if self
+                .master
+                .lock()
+                .unwrap()
+                .process_group_leader()
+                .is_some_and(|group| group > 0 && group as u32 != pid)
+            {
+                return Some("foreground command".into());
+            }
+            return None;
+        };
+        // The shell itself: if another program has taken its place, that
+        // program is what is running.
+        for (other, _, name) in &processes {
+            if *other == pid {
+                let name = basename(name);
+                if name != self.shell_name {
+                    return Some(name);
+                }
+            }
+        }
+        // Otherwise, whatever the shell is running as a child.
+        processes
+            .iter()
+            .find(|(_, parent, _)| *parent == pid)
+            .map(|(_, _, name)| basename(name))
+    }
+}
+
+/// The last part of a program's path: its name.
+fn basename(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_string()
+}
+
+/// Every process on the machine as `(id, parent id, program)`. Shells and
+/// programs come and go between calls; what is gone is simply not in the
+/// list any more.
+fn process_list() -> Option<Vec<(u32, u32, String)>> {
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,comm="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    Some(
+        text.lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let pid = fields.next()?.parse().ok()?;
+                let parent = fields.next()?.parse().ok()?;
+                let program = fields.next()?.to_string();
+                Some((pid, parent, program))
+            })
+            .collect(),
+    )
 }
 
 impl Drop for Terminal {
@@ -416,5 +503,92 @@ mod tests {
         // Both are up to date again.
         output.push(b"more\n");
         assert_eq!(early.next().await, late.next().await);
+    }
+
+    #[tokio::test]
+    async fn killing_a_busy_terminal_really_ends_its_shell() {
+        let output = Output::new(4096);
+        let shell = Terminal::spawn(
+            100,
+            &std::env::temp_dir(),
+            &[],
+            &[],
+            80,
+            24,
+            Arc::clone(&output),
+        )
+        .unwrap();
+        shell.input(b"sleep 15\n");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let command = shell.running_command();
+                if matches!(command.as_deref(), Some("sleep" | "foreground command")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a foreground job must trigger the busy warning");
+        shell.kill();
+        // Only the child watcher marks this output as ended. This verifies
+        // the process actually stopped, independent of the editor's view.
+        tokio::time::timeout(Duration::from_secs(5), output.wait_for_end())
+            .await
+            .expect("the shell should exit before the sleep finishes");
+        assert!(shell.gone.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_command_running_in_the_terminal_is_named() {
+        let dir = std::env::temp_dir().join(format!("ferrocode-term-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = Output::new(4096);
+        let terminal = Terminal::spawn(99, &dir, &[], &[], 80, 24, Arc::clone(&output)).unwrap();
+
+        // Wait for the shell to show itself: its prompt (whatever it looks
+        // like) is the first thing it prints, and it comes with readiness.
+        let mut follower = output.follow();
+        let step = follower.next().await;
+        let screen = String::from_utf8_lossy(&step.bytes).into_owned();
+        assert!(step.ended.is_none(), "the shell ended at once: {screen:?}");
+
+        // The shell starts out running nothing.
+        let mut idle = false;
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            if terminal.running_command().is_none() {
+                idle = true;
+                break;
+            }
+        }
+        assert!(idle, "a fresh shell runs no command: {screen:?}");
+
+        // A command that runs a while is named after its program.
+        terminal.input(b"sleep 5\n");
+        let mut named = None;
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(command) = terminal.running_command() {
+                named = Some(command);
+                break;
+            }
+        }
+        assert_eq!(
+            named.as_deref(),
+            Some("sleep"),
+            "the shell printed: {screen:?}"
+        );
+
+        // Once the shell is gone, nothing is running in it any more.
+        terminal.kill();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !output.has_ended() {
+            assert!(std::time::Instant::now() < deadline, "the shell ended");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(terminal.running_command(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

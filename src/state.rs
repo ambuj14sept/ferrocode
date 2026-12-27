@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use ferrocode_core::changes::{self, BaseTree, Change, WorkingSet};
-use ferrocode_core::protocol::{Artifact, Identity};
+use ferrocode_core::protocol::{Artifact, Identity, TermTarget};
+use ferrocode_core::terminal_view::TerminalView;
 use ferrocode_core::tree::{self, Node};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -53,7 +54,22 @@ pub struct Session {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarView {
     Explorer,
+    Search,
     SourceControl,
+}
+
+/// What the sidebar's search is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchStatus {
+    /// No search has been asked for (or the last one was cancelled).
+    Idle,
+    /// Under way, with how many of the files have been looked at.
+    Running { done: usize, total: usize },
+    /// The helper is searching its local copy of the repository; how far
+    /// it has got is not known.
+    Searching,
+    /// Finished; `truncated` says the match limit cut it short.
+    Done { truncated: bool },
 }
 
 /// What is shown in the panel under the editor.
@@ -152,12 +168,31 @@ pub struct AppState {
     pub log_tick: RwSignal<u64>,
     /// The stored session has been loaded, so it is safe to save over it.
     pub restored: RwSignal<bool>,
+    /// Another tab of this browser is editing the open repository (one tab
+    /// per repository+branch); this tab is read-only until it takes over.
+    pub locked_out: RwSignal<bool>,
+    /// The repository another tab is editing, with the "Use here?" dialog up.
+    pub takeover_open: RwSignal<Option<String>>,
+    /// The fuzzy file finder's box is up (Cmd/Ctrl+P).
+    pub quick_open: RwSignal<bool>,
+    // ---- the sidebar's search over file contents ----
+    pub search_query: RwSignal<String>,
+    /// Distinguish upper and lower case.
+    pub search_case: RwSignal<bool>,
+    /// Only match between non-word characters.
+    pub search_word: RwSignal<bool>,
+    /// What the last search found, file by file, newest work at the end.
+    pub search_results: RwSignal<Vec<crate::search::FileMatches>>,
+    pub search_status: RwSignal<SearchStatus>,
+    /// Bumped whenever a new search starts, so an old one stops.
+    pub search_generation: RwSignal<u64>,
 
     pub panel_tab: RwSignal<PanelTab>,
     pub helper: RwSignal<HelperStatus>,
     pub folder_git: RwSignal<Option<FolderGit>>,
-    /// The terminal on screen, if any.
-    pub term_id: RwSignal<Option<u32>>,
+    /// The shared list belongs to the mount. Selection belongs to this page.
+    pub shells: RwSignal<Vec<u64>>,
+    pub terminal: RwSignal<TerminalView>,
     /// Builds stored by the helper.
     pub artifacts: RwSignal<Vec<Artifact>>,
     /// Who commits are attributed to, once GitHub has said who the token
@@ -227,10 +262,20 @@ impl AppState {
             commit_message: RwSignal::new(String::new()),
             log_tick: RwSignal::new(0),
             restored: RwSignal::new(false),
+            locked_out: RwSignal::new(false),
+            takeover_open: RwSignal::new(None),
+            quick_open: RwSignal::new(false),
+            search_query: RwSignal::new(String::new()),
+            search_case: RwSignal::new(false),
+            search_word: RwSignal::new(false),
+            search_results: RwSignal::new(Vec::new()),
+            search_status: RwSignal::new(SearchStatus::Idle),
+            search_generation: RwSignal::new(0),
             panel_tab: RwSignal::new(PanelTab::Output),
             helper: RwSignal::new(HelperStatus::NotPaired),
             folder_git: RwSignal::new(None),
-            term_id: RwSignal::new(None),
+            shells: RwSignal::new(Vec::new()),
+            terminal: RwSignal::new(TerminalView::Requested(TermTarget::First)),
             artifacts: RwSignal::new(Vec::new()),
             identity: RwSignal::new(None),
             theme: RwSignal::new(crate::theme::stored().id),

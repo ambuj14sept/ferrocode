@@ -23,6 +23,7 @@ mod tests;
 mod workspace;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -46,7 +47,7 @@ USAGE
 
 OPTIONS FOR serve
     --port <n>               Local port to listen on (default 7717)
-    --mount-root <dir>       Repositories appear at <dir>/<repo> (default ~/ferrocode)
+    --mount-root <dir>       Repositories appear at <dir>/<owner>/<repo> (default ~/ferrocode)
     --allow-origin <address> Also accept the editor served at this address, for
                              example https://you.github.io/ferrocode/ (the one
                              from `trunk serve`, http://localhost:8080, always is).
@@ -138,6 +139,7 @@ fn parse_args(args: &[String]) -> Result<(Command, Common), String> {
     let mut serve = server::ServeOptions {
         port: server::DEFAULT_PORT,
         mount_root: None,
+        idle_unmount: server::IDLE_UNMOUNT,
         origins: Vec::new(),
     };
     let mut common = Common {
@@ -165,6 +167,12 @@ fn parse_args(args: &[String]) -> Result<(Command, Common), String> {
                     .map_err(|_| "--port needs a number below 65536".to_string())?
             }
             "--mount-root" => serve.mount_root = Some(PathBuf::from(value("--mount-root")?)),
+            "--idle-unmount-secs" => {
+                serve.idle_unmount = Duration::from_secs(number(
+                    "--idle-unmount-secs",
+                    value("--idle-unmount-secs")?,
+                )?)
+            }
             "--allow-origin" => serve.origins.push(value("--allow-origin")?),
             "--read-ahead-mb" => {
                 common.read_ahead_mb = number("--read-ahead-mb", value("--read-ahead-mb")?)?

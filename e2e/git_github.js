@@ -151,6 +151,10 @@ function serveGit(req, res, body, url) {
 
 function handle(req, res, body) {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  // Two repository names backed by the same fixture, with distinct
+  // mount paths and git URLs for the live repository switch test.
+  const split = /^\/(?:repos\/)?demo\/splitproxy(?:\.git)?(?:\/|$)/.test(url.pathname);
+  if (split) url.pathname = url.pathname.replace('/demo/splitproxy', '/demo/site');
   if (url.pathname.startsWith('/demo/site.git/')) return serveGit(req, res, body, url);
   if (url.pathname === '/__test/git') return send(res, 200, gitRequests);
   if (url.pathname === '/__test/releases') {
@@ -223,11 +227,11 @@ function handle(req, res, body) {
   }
   if (route === `GET ${repo}`) {
     return send(res, 200, {
-      full_name: 'demo/site',
+      full_name: split ? 'demo/splitproxy' : 'demo/site',
       default_branch: 'main',
       private: false,
       // The editor derives the git address from this: <html_url>.git
-      html_url: `http://127.0.0.1:${PORT}/demo/site`,
+      html_url: `http://127.0.0.1:${PORT}/demo/${split ? 'splitproxy' : 'site'}`,
       ...(authed ? { permissions: { push: true, pull: true } } : {}),
     });
   }

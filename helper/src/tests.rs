@@ -1298,3 +1298,123 @@ mod mounted {
         workspace.close(false).await;
     }
 }
+
+/// The helper searches a folder for a query: text files in nested folders
+/// are searched in path order, `.git` and binary files are not, and the
+/// case and whole-word options reach the matcher.
+#[test]
+fn a_folder_is_searched_for_text() {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "ferrocode-search-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(root.join("src/deep")).unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(
+        root.join("src/deep/main.rs"),
+        "fn main() {\n    println!(\"hello\");\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("notes.txt"), "Hello there.\n").unwrap();
+    std::fs::write(root.join(".git/config"), "hello in git\n").unwrap();
+    std::fs::write(root.join("blob.bin"), [0x00, b'h', b'e', b'l', b'l', b'o', 0x00]).unwrap();
+
+    let mut found = Vec::new();
+    let (files, truncated) = crate::server::search_folder(
+        &root,
+        "hello",
+        false,
+        false,
+        &mut |path, matches| {
+            found.push((path, matches));
+            true
+        },
+    );
+    // Three files were read; the binary one had nothing searchable.
+    assert_eq!(files, 3);
+    assert!(!truncated);
+    assert_eq!(
+        found.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
+        ["notes.txt", "src/deep/main.rs"],
+        "path order, .git and binaries skipped"
+    );
+    // Case-insensitive by default: both files matched.
+    assert_eq!(found[0].1.len(), 1);
+    assert_eq!(found[0].1[0].line, 1);
+    assert_eq!(found[1].1.len(), 1);
+    assert_eq!(found[1].1[0].line, 2);
+
+    // Case-sensitive: only the lowercase one.
+    found.clear();
+    crate::server::search_folder(&root, "Hello", true, false, &mut |path, matches| {
+        found.push((path, matches));
+        true
+    });
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, "notes.txt");
+
+    // Whole word: "hello" in `println!("hello")` still counts.
+    found.clear();
+    crate::server::search_folder(&root, "hello", false, true, &mut |path, matches| {
+        found.push((path, matches));
+        true
+    });
+    assert_eq!(found.len(), 2);
+
+    // Stopping from the callback ends the walk early.
+    let mut seen = 0;
+    let (files, _) = crate::server::search_folder(&root, "e", false, false, &mut |_, _| {
+        seen += 1;
+        seen < 1
+    });
+    assert_eq!(seen, 1);
+    assert!(files >= 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The artifact store lists the builds of one repository — what the editors
+/// of that repository are shown — without touching the others.
+#[test]
+fn the_artifact_store_lists_builds_by_repository() {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "ferrocode-artifacts-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let store = crate::artifacts::ArtifactStore::open(&root).unwrap();
+    std::fs::create_dir_all(store.staging_dir()).unwrap();
+    let build = |name: &str, repo: &str| {
+        let staged = store.staging_dir().join(name);
+        std::fs::write(&staged, format!("#!/bin/sh\necho {name}\n")).unwrap();
+        store
+            .register(
+                &staged,
+                name,
+                crate::artifacts::Origin {
+                    repo: repo.into(),
+                    branch: "main".into(),
+                    commit: "0123456789abcdef".into(),
+                    modified: false,
+                },
+            )
+            .unwrap()
+    };
+    build("one", "demo/site");
+    build("two", "someone/other");
+    build("three", "demo/site");
+
+    let mut site: Vec<String> = store
+        .list_for("demo/site")
+        .iter()
+        .map(|artifact| artifact.name.clone())
+        .collect();
+    site.sort_unstable();
+    assert_eq!(site, ["one", "three"], "only that repository's builds");
+    assert_eq!(store.list_for("someone/other").len(), 1);
+    assert_eq!(store.list_for("demo/none").len(), 0, "an unknown repository has none");
+    assert_eq!(store.list().len(), 3, "the whole store still lists everything");
+    let _ = std::fs::remove_dir_all(&root);
+}

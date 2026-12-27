@@ -122,6 +122,21 @@ impl ArtifactStore {
         items
     }
 
+    /// The builds of one repository (`owner/repo`), newest first — what
+    /// the editors of that repository are shown.
+    pub fn list_for(&self, repo: &str) -> Vec<Artifact> {
+        let mut items: Vec<Artifact> = self
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|item| item.repo == repo)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        items
+    }
+
     /// Takes over the file at `staged` (which must be in the staging
     /// directory) as a new artifact called `name`.
     pub fn register(&self, staged: &Path, name: &str, origin: Origin) -> Result<Artifact, String> {
