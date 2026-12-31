@@ -1,7 +1,7 @@
 //! One repository opened as a folder: its store, the folder and the mount,
 //! and the two ways the folder moves to another commit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -10,35 +10,17 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::backend::{FileState, LocalChange, OpenParams};
 use crate::fetcher::Fetcher;
-use crate::fs::{FsConfig, ReadAhead, RepoFs, Touched};
+use crate::fs::{FsConfig, RepoFs};
 use crate::github::{self, TreeItem};
 use crate::gitstore::{GitStore, HeadState};
 use crate::mount::{self, Mounted};
 
-pub struct OpenParams {
-    pub owner: String,
-    pub repo: String,
-    /// Where git fetches from and pushes to.
-    pub git_url: String,
-    /// GitHub's REST address, used only when `items` is not given.
-    pub api_base: String,
-    pub token: Option<String>,
-    /// `None` opens the repository's default branch.
-    pub branch: Option<String>,
-    /// The commit to show. `None` shows the newest one on the branch.
-    pub head_sha: Option<String>,
-    /// The commit's files with their sizes, if the caller already has them.
-    pub items: Option<Vec<TreeItem>>,
-    pub cache_dir: PathBuf,
-    pub folder: PathBuf,
-    pub read_ahead: ReadAhead,
-    pub attr_cache_secs: u32,
-    /// Download ahead of time what was read in the last session.
-    pub prefetch: bool,
-    /// Name and e-mail for commits made in the folder.
-    pub identity: Option<(String, String)>,
-}
+/// One repository opened as a folder: its store, the folder and the mount,
+/// and the two ways the folder moves to another commit. What a session is
+/// asked to open is [`crate::backend::OpenParams`], shared with the
+/// standard backend.
 
 /// A file not read for this many sessions is no longer downloaded ahead of
 /// time when the repository is opened.
@@ -176,24 +158,7 @@ pub struct Workspace {
 }
 
 /// What `Workspace::open` hands back besides the workspace.
-pub struct Feeds {
-    /// Every path changed through the folder.
-    pub changes: mpsc::UnboundedReceiver<Touched>,
-    /// `false` when the folder is unmounted from outside the helper.
-    pub mount_signals: mpsc::Receiver<bool>,
-}
-
-impl Feeds {
-    /// Resolves when the folder is unmounted from outside the helper.
-    pub async fn unmounted_outside(signals: &mut mpsc::Receiver<bool>) {
-        loop {
-            match signals.recv().await {
-                Some(true) => log::debug!("the system attached to the folder server"),
-                Some(false) | None => return,
-            }
-        }
-    }
-}
+pub use crate::backend::Feeds;
 
 pub fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
@@ -583,6 +548,111 @@ impl Workspace {
             percent(have_bytes, total_bytes),
             megabytes(store.disk_bytes().await)
         );
+    }
+}
+
+/// The on-demand folder behind the session's view of the repository's
+/// files.
+#[async_trait::async_trait]
+impl crate::backend::RepoBackend for Workspace {
+    fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    fn repo(&self) -> &str {
+        &self.repo
+    }
+
+    fn branch(&self) -> &str {
+        &self.branch
+    }
+
+    fn git_url(&self) -> &str {
+        &self.git_url
+    }
+
+    fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
+    fn token(&self) -> Option<&str> {
+        Workspace::token(self)
+    }
+
+    fn head(&self) -> HeadState {
+        Workspace::head(self)
+    }
+
+    fn banner_line(&self) -> &'static str {
+        "files download as they are read"
+    }
+
+    fn builds_stay_in_folder(&self) -> bool {
+        false
+    }
+
+    async fn edit(&self, path: &str, content: Option<&[u8]>) -> Result<bool, String> {
+        self.fs.apply_edit(path, content)
+    }
+
+    async fn revert(&self, path: &str) -> Result<(), String> {
+        self.fs.revert(path)
+    }
+
+    async fn local_changes(&self) -> Vec<LocalChange> {
+        self.fs.local_changes()
+    }
+
+    fn file_state(&self, path: &str) -> FileState {
+        if !self.fs.exists(path) {
+            FileState::Deleted
+        } else {
+            match self.fs.local_size(path) {
+                Some(size) => FileState::Changed { size },
+                // Still the commit's version, or a folder or a symlink.
+                None => FileState::Unchanged,
+            }
+        }
+    }
+
+    fn read_local(&self, path: &str) -> Option<Vec<u8>> {
+        self.fs.read_local(path)
+    }
+
+    async fn ignored(&self, paths: &[String]) -> Result<HashSet<String>, String> {
+        self.store.ignored(&self.folder, paths).await
+    }
+
+    async fn is_dirty(&self) -> bool {
+        self.store.is_dirty(&self.folder).await
+    }
+
+    async fn set_credential_helper(&self, exe: &Path) -> Result<(), String> {
+        self.store.set_credential_helper(exe).await
+    }
+
+    async fn set_identity(&self, name: &str, email: &str) -> Result<(), String> {
+        self.store.set_identity(name, email).await
+    }
+
+    async fn move_to(&self, sha: &str, items: Option<Vec<TreeItem>>) -> Result<(), String> {
+        Workspace::move_to(self, sha, items).await
+    }
+
+    async fn poll_git(&self) -> Option<HeadState> {
+        Workspace::poll_git(self).await
+    }
+
+    async fn close(&self, already_unmounted: bool) {
+        Workspace::close(self, already_unmounted).await
     }
 }
 

@@ -1,0 +1,197 @@
+# No release credentials. The release workflow also runs these jobs on its tag.
+name: tests
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main, "ci/ferrocode-**"]
+
+# Reading the repository is all any job here needs.
+permissions:
+  contents: read
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - run: rustup target add wasm32-unknown-unknown
+      - run: node --test scripts/*.test.mjs
+      - run: cargo test --locked -p ferrocode-core
+      - run: cargo check --locked -p ferrocode --target wasm32-unknown-unknown
+      - run: cargo install trunk --locked
+      - run: node scripts/build-web.mjs --test
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: editor-test
+          path: dist
+          if-no-files-found: error
+
+  browser:
+    needs: [web, desktop]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-22.04, ubuntu-24.04, ubuntu-26.04, windows-2022]
+        browser: [chrome, firefox]
+        include:
+          - os: windows-2022
+            browser: edge
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: editor-test
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ferrocode-companion-${{ matrix.os }}
+          path: installer
+      - name: Install the Mac app from the disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          images=("$PWD"/installer/*.dmg)
+          test "${#images[@]}" -eq 1
+          image="${images[0]}"
+          hdiutil verify "$image"
+          mount="$RUNNER_TEMP/ferro-dmg"
+          hdiutil attach "$image" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$HOME/Applications/Ferrocode.app"
+          test ! -e "$app"
+          mkdir -p "$HOME/Applications"
+          ditto "$mount/Ferrocode.app" "$app"
+          plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$app/Contents/Info.plist" | grep -x ferrocode
+          for binary in ferrocoded ferrocode-desktop; do
+            lipo -verify_arch "$(uname -m)" "$app/Contents/MacOS/$binary"
+          done
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
+          echo "INSTALLED_BIN=$app/Contents/MacOS" >> "$GITHUB_ENV"
+          echo "INSTALLER_FILE=$image" >> "$GITHUB_ENV"
+      - name: Install the Ubuntu package and check URI registration
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=("$PWD"/installer/*.deb)
+          test "${#packages[@]}" -eq 1
+          package="${packages[0]}"
+          test "$(dpkg-deb --field "$package" Architecture)" = amd64
+          sudo apt-get update
+          sudo apt-get install -y xvfb dbus-x11 desktop-file-utils xdg-utils "$package"
+          sudo update-desktop-database /usr/share/applications
+          grep -il 'x-scheme-handler/ferrocode' /usr/share/applications/*.desktop
+          echo "INSTALLED_BIN=/usr/bin" >> "$GITHUB_ENV"
+          echo "INSTALLER_FILE=$package" >> "$GITHUB_ENV"
+      - name: Install the Windows per-user executable and check URI registration
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem installer -Filter *.exe)
+          if ($files.Count -ne 1) { throw 'Expected one NSIS installer' }
+          $installer = $files[0].FullName
+          $process = Start-Process -FilePath $installer -ArgumentList '/S' -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw 'NSIS installation failed' }
+          $command = (Get-Item 'HKCU:\Software\Classes\ferrocode\shell\open\command').GetValue('')
+          if ($command -notmatch '^"([^"]+\.exe)"') { throw 'Missing per-user launch handler' }
+          $bin = Split-Path -Parent $Matches[1]
+          "INSTALLED_BIN=$bin" >> $env:GITHUB_ENV
+          "INSTALLER_FILE=$installer" >> $env:GITHUB_ENV
+      - name: Open the installed application twice through its URI
+        env:
+          CHECK_RUNNER: ${{ runner.environment }}
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a dbus-run-session -- node scripts/installed-helper.mjs
+          else
+            node scripts/installed-helper.mjs
+          fi
+      - run: npm ci --prefix e2e
+      - name: Run two independent profiles
+        env:
+          TEST_BROWSER: ${{ matrix.browser }}
+        run: node e2e/browser-ci.js
+      - name: Editor regression and macOS mount suites
+        if: matrix.os == 'macos-15' && matrix.browser == 'chrome'
+        run: node e2e/serve-local.js run address recents tabs search themes terminal refused
+
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p ferrocode-native
+
+  helper:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p ferrocode-helper --bin ferrocoded
+      - run: cargo test --locked -p ferrocode-helper --test approval
+
+  serve:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p ferrocode-helper --test serve
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15, bundle: dmg, ext: dmg}
+          - {os: macos-15-intel, bundle: dmg, ext: dmg}
+          - {os: ubuntu-22.04, bundle: deb, ext: deb}
+          - {os: ubuntu-24.04, bundle: deb, ext: deb}
+          - {os: ubuntu-26.04, bundle: deb, ext: deb}
+          - {os: windows-2022, bundle: nsis, ext: exe}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      # What the window and its tray are drawn with, on Linux.
+      - name: Linux window libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+      - run: npm ci
+        working-directory: desktop
+      - run: node build-sidecar.js
+        working-directory: desktop
+      - run: cargo test --locked --manifest-path desktop/Cargo.toml
+      - run: npx --no-install tauri build --ci --bundles ${{ matrix.bundle }}
+        working-directory: desktop
+      # actions/upload-artifact, v4.6.2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ferrocode-companion-${{ matrix.os }}
+          if-no-files-found: error
+          path: desktop/target/release/bundle/${{ matrix.bundle }}/*.${{ matrix.ext }}

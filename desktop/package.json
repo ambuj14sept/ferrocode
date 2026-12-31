@@ -1,0 +1,13 @@
+{
+  "name": "ferrocode-desktop",
+  "private": true,
+  "description": "Builds the Ferrocode desktop companion: the Tauri launcher with the ferrocoded helper beside it",
+  "scripts": {
+    "sidecar": "node build-sidecar.js",
+    "tauri": "tauri",
+    "build": "node build-sidecar.js && tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

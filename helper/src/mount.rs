@@ -1,7 +1,6 @@
 //! Serving a folder on a local port and attaching it to a path on this
 //! machine, and detaching it again.
 
-use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -12,21 +11,9 @@ use tokio::task::JoinHandle;
 
 use crate::fs::RepoFs;
 
-pub fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
-    let mut bytes = [0u8; N];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .map_err(|e| format!("could not read random bytes: {e}"))?;
-    Ok(bytes)
-}
-
-/// Random bytes as lowercase hex, for secrets.
-pub fn random_hex<const N: usize>() -> Result<String, String> {
-    Ok(random_bytes::<N>()?
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
-}
+// Random names and secrets come from the portable core, the same on every
+// platform (this used to be /dev/urandom here).
+pub use ferrocode_native::random::{bytes as random_bytes, hex as random_hex};
 
 /// True if something is mounted at `path`.
 pub fn is_mount_point(path: &Path) -> bool {

@@ -3,9 +3,8 @@
 //!
 //! The address is `…/#/owner/repo@branch` while a repository is open. The
 //! hash is the only part of the address a page can rewrite, so reload,
-//! duplicate, bookmark and Back all keep working on it. The helper's
-//! one-time `#helper=…` pairing address is taken before the route is read
-//! (see `js/helper_bridge.js`).
+//! duplicate, bookmark and Back all keep working on it. Pairing happens in the
+//! terminal panel without replacing this route.
 
 pub use ferrocode_core::route::Route;
 use wasm_bindgen::prelude::*;

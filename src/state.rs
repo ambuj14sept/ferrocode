@@ -85,6 +85,10 @@ pub enum PanelTab {
 pub enum HelperStatus {
     /// This browser has never been given a helper's address.
     NotPaired,
+    Launching,
+    Pairing(String),
+    SetupError(String),
+    ProjectError(String),
     /// Paired, but the helper is not answering; retrying in the background.
     Offline,
     /// Connected; no repository of this editor is mounted.
@@ -92,7 +96,9 @@ pub enum HelperStatus {
     /// The helper is mounting the open repository.
     Opening,
     /// The open repository is mounted at `folder`.
-    Attached { folder: String },
+    Attached {
+        folder: String,
+    },
 }
 
 /// Where git in the helper's folder stands.

@@ -2,18 +2,17 @@
 //!
 //! One HTTP server on 127.0.0.1. `/ws` is a WebSocket carrying the messages
 //! of `ferrocode_core::protocol`; `/artifacts/<id>` downloads a stored
-//! build. Both need the pairing secret, and the WebSocket also refuses
-//! pages from other origins.
+//! build. Both require single-use, origin-bound tickets from /pair.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as UrlPath, Query, State};
+use axum::extract::{Path as UrlPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -29,13 +28,17 @@ use tokio::task::JoinHandle;
 
 use crate::access::{self, Reading};
 use crate::artifacts::{self, ArtifactStore, Origin};
+use crate::backend::OpenParams;
+use crate::backend::{Feeds, RepoBackend};
 use crate::github::TreeItem;
 use crate::gitstore::{base64, http_origin, token_is_for, INHERITED, ISOLATION};
-use crate::ipc::{self, Request, Response as IpcResponse};
+use crate::standard;
 use crate::sync::Syncer;
-use crate::terminal::{Follower, Output, Terminal};
-use crate::workspace::{Feeds, OpenParams, Workspace};
+#[cfg(target_os = "macos")]
+use crate::workspace::Workspace;
 use crate::Common;
+use ferrocode_native::ipc::{self, Request, Response as IpcResponse};
+use ferrocode_native::terminal::{Follower, Output, Terminal};
 
 pub struct ServeOptions {
     pub port: u16,
@@ -48,6 +51,10 @@ pub struct ServeOptions {
     /// address of the page, for example `https://you.github.io/ferrocode/`.
     /// The editor served by `trunk serve` is always allowed.
     pub origins: Vec<String>,
+    /// Open repositories as plain Git working directories, never mounting
+    /// the on-demand folder — for machines where mounting is not possible
+    /// or not wanted.
+    pub standard_folders: bool,
 }
 
 pub const DEFAULT_PORT: u16 = 7717;
@@ -86,16 +93,25 @@ struct SharedTerm {
     /// Empty only for the instant between the terminal being announced and
     /// its shell having started.
     terminal: OnceLock<Terminal>,
+    stopping: AtomicBool,
 }
 
 impl SharedTerm {
     /// Ends the shell, if it is still running, and says so to the editors
     /// showing it.
     fn end(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
         if let Some(terminal) = self.terminal.get() {
+            // The native waiter sends the exit acknowledgement after reaping
+            // the child. A restart must wait for that acknowledgement.
             terminal.kill();
+        } else {
+            self.output.end(None);
         }
-        self.output.end(None);
+    }
+
+    fn available(&self) -> bool {
+        !self.stopping.load(Ordering::SeqCst) && !self.output.has_ended()
     }
 }
 
@@ -122,7 +138,7 @@ impl Shells {
         ServerMsg::Terminals {
             shells: live
                 .values()
-                .filter(|t| !t.output.has_ended())
+                .filter(|t| t.available())
                 .map(|t| t.number)
                 .collect(),
         }
@@ -137,12 +153,12 @@ impl Shells {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut live = self.live.lock().unwrap();
         let existing = match target {
-            TermTarget::First => live.values().find(|t| !t.output.has_ended()),
+            TermTarget::First => live.values().find(|t| t.available()),
             TermTarget::New => None,
             TermTarget::Join(number) => {
                 let term = live
                     .get(&number)
-                    .filter(|t| !t.output.has_ended())
+                    .filter(|t| t.available())
                     .ok_or("That terminal is no longer running in this repository.")?;
                 Some(term)
             }
@@ -155,6 +171,7 @@ impl Shells {
             number,
             output: Output::new(KEPT_OUTPUT),
             terminal: OnceLock::new(),
+            stopping: AtomicBool::new(false),
         });
         live.insert(number, Arc::clone(&term));
         let _ = self.out.send(Self::list(&live));
@@ -177,17 +194,26 @@ impl Shells {
         terms.iter().find_map(|term| shell_command(term))
     }
 
-    fn end_all(&self) {
+    fn end_all(&self) -> Vec<Arc<Output>> {
         let terms = std::mem::take(&mut *self.live.lock().unwrap());
-        for term in terms.into_values() {
-            term.end();
-        }
+        terms
+            .into_values()
+            .map(|term| {
+                term.end();
+                term.output.clone()
+            })
+            .collect()
     }
 }
 
 /// Passes what a shell prints on to one editor, as that editor's terminal
 /// `id`, for as long as the shell runs.
-async fn forward(mut follower: Follower, id: u32, to: mpsc::Sender<ServerMsg>) {
+async fn forward(
+    mut follower: Follower,
+    term: Arc<SharedTerm>,
+    id: u32,
+    to: mpsc::Sender<ServerMsg>,
+) {
     loop {
         let step = follower.next().await;
         if !step.bytes.is_empty() {
@@ -201,6 +227,13 @@ async fn forward(mut follower: Follower, id: u32, to: mpsc::Sender<ServerMsg>) {
             }
         }
         if let Some(code) = step.ended {
+            // All viewers must distinguish a deliberate trash action from
+            // a normal exit, even if the OS supplied a termination code.
+            let code = if term.stopping.load(Ordering::SeqCst) {
+                None
+            } else {
+                code
+            };
             let _ = to.send(ServerMsg::TermExit { id, code }).await;
             return;
         }
@@ -220,9 +253,10 @@ impl Showing {
         // A short-lived shell can otherwise exit before the page joins it.
         let shell = term.number;
         let reader = term.output.follow();
+        let streamed = term.clone();
         let forwarder = tokio::spawn(async move {
             if to.send(ServerMsg::TermAttached { id, shell }).await.is_ok() {
-                forward(reader, id, to).await;
+                forward(reader, streamed, id, to).await;
             }
         });
         Self {
@@ -256,7 +290,7 @@ pub struct Page {
     /// What a browser says the page is when it connects (the `Origin`
     /// header): scheme, host and port, without a path.
     pub origin: String,
-    /// The page's own address, which the pairing secret is appended to.
+    /// The editor page address.
     pub address: String,
     /// The page is on this computer.
     pub local: bool,
@@ -345,7 +379,7 @@ fn allowed_pages(asked: &[String]) -> Result<Vec<Page>, String> {
 struct Session {
     /// `owner/repo`: how editors and terminals name this repository.
     key: String,
-    workspace: Arc<Workspace>,
+    workspace: Arc<dyn RepoBackend>,
     syncer: Arc<Syncer>,
     tasks: Vec<JoinHandle<()>>,
     /// Whether this machine lets the helper, and so the commands in the
@@ -374,7 +408,7 @@ async fn run_search(
     case_sensitive: bool,
     whole_word: bool,
 ) {
-    let folder = session.workspace.folder.clone();
+    let folder = session.workspace.folder().to_path_buf();
     let out = session.out.clone();
     let (files, truncated) = search_folder(
         &folder,
@@ -385,11 +419,7 @@ async fn run_search(
             if session.search.load(Ordering::Relaxed) != id {
                 return false;
             }
-            let _ = out.send(ServerMsg::SearchResults {
-                id,
-                path,
-                matches,
-            });
+            let _ = out.send(ServerMsg::SearchResults { id, path, matches });
             true
         },
     );
@@ -501,9 +531,15 @@ fn decode(bytes: &[u8]) -> Option<String> {
 struct App {
     port: u16,
     pages: Vec<Page>,
-    secret: String,
+    access: Arc<crate::pairing::Access>,
     cache_dir: PathBuf,
+    /// Per-user application data, where the standard working directories
+    /// live, away from the caches and mount points.
+    data_dir: PathBuf,
     mount_root: PathBuf,
+    /// Open repositories as plain Git working directories, never mounting
+    /// the on-demand folder.
+    standard_folders: bool,
     /// How long an idle folder stays mounted (see `reap_idle_folders`).
     idle_unmount: Duration,
     common: Common,
@@ -544,35 +580,36 @@ impl App {
     }
 }
 
-fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.bytes()
-            .zip(b.bytes())
-            .fold(0, |acc, (x, y)| acc | (x ^ y))
-            == 0
-}
-
-/// The pairing secret: made once, kept in a file only the user can read.
-fn pairing_secret(cache_dir: &std::path::Path) -> Result<String, String> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let path = cache_dir.join("pairing-secret");
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        let existing = existing.trim().to_string();
-        if existing.len() == 32 && existing.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            return Ok(existing);
+/// Opens the repository's files the way this platform does: the on-demand
+/// folder on macOS — falling back to a standard working directory when
+/// mounting fails — and the standard working directory everywhere else.
+async fn open_backend(
+    app: &Arc<App>,
+    params: OpenParams,
+) -> Result<(Arc<dyn RepoBackend>, Feeds), String> {
+    let forced = app.standard_folders || std::env::var_os("FERROCODE_STANDARD_FOLDERS").is_some();
+    log::debug!(
+        "opening {}/{}: {}",
+        params.owner,
+        params.repo,
+        if forced {
+            "a plain Git working directory (FERROCODE_STANDARD_FOLDERS)"
+        } else {
+            "this platform's usual way"
+        }
+    );
+    #[cfg(target_os = "macos")]
+    if !forced {
+        match Workspace::open(params.clone()).await {
+            Ok((workspace, feeds)) => return Ok((Arc::new(workspace), feeds)),
+            Err(error) => log::warn!(
+                "could not mount the on-demand folder ({error}); \
+                 using a plain Git working directory instead"
+            ),
         }
     }
-    let secret = crate::mount::random_hex::<16>()?;
-    let _ = std::fs::remove_file(&path);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| format!("could not create {}: {e}", path.display()))?;
-    std::io::Write::write_all(&mut file, secret.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(secret)
+    let (workspace, feeds) = standard::open(params, &app.exe, &app.socket_path).await?;
+    Ok((workspace, feeds))
 }
 
 fn tree_items(tree: Vec<TreeFile>) -> Vec<TreeItem> {
@@ -592,73 +629,118 @@ fn tree_items(tree: Vec<TreeFile>) -> Vec<TreeItem> {
         .collect()
 }
 
-pub async fn serve(options: ServeOptions, common: Common) -> Result<(), String> {
+#[cfg(test)]
+mod in_process;
+
+fn routes(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/", get(|| async { "ferrocode helper\n" }))
+        .route("/pair", get(pair_handler))
+        .route("/ws", get(ws_handler))
+        .route("/artifacts/{id}", get(download).options(preflight))
+        .with_state(app)
+}
+
+fn prepare_app(options: ServeOptions, common: Common) -> Result<Arc<App>, String> {
     let cache_dir = common.cache_dir()?;
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| format!("could not create {}: {e}", cache_dir.display()))?;
-    let secret = pairing_secret(&cache_dir)?;
+    let data_dir = common.data_dir()?;
+    let access = crate::pairing::Access::open(&data_dir)?;
     let exe = std::env::current_exe()
         .map_err(|e| format!("could not find this program's own path: {e}"))?;
 
     // `ferro` in the terminal is this same program.
     let bin_dir = cache_dir.join("bin");
     std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
     let link = bin_dir.join("ferro");
-    let _ = std::fs::remove_file(&link);
-    std::os::unix::fs::symlink(&exe, &link)
-        .map_err(|e| format!("could not create {}: {e}", link.display()))?;
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&exe, &link)
+            .map_err(|e| format!("could not create {}: {e}", link.display()))?;
+    }
+    #[cfg(windows)]
+    {
+        // A symlink needs privileges Windows users do not always have, so
+        // the program is copied there instead.
+        let exe_link = bin_dir.join("ferro.exe");
+        let _ = std::fs::remove_file(&exe_link);
+        std::fs::copy(&exe, &exe_link)
+            .map_err(|e| format!("could not create {}: {e}", exe_link.display()))?;
+    }
 
     let mut socket_path = cache_dir
         .join("run")
         .join(format!("h-{}.sock", std::process::id()));
+    #[cfg(unix)]
     if socket_path.as_os_str().len() > 100 {
         // Unix socket paths are limited to about 104 bytes.
         socket_path = PathBuf::from(format!(
             "/tmp/ferrocode-{}.sock",
-            crate::mount::random_hex::<8>()?
+            ferrocode_native::random::hex::<8>()?
         ));
     }
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let ipc_listener = ipc::bind(&socket_path)?;
 
     let mount_root = match options.mount_root {
         Some(root) => root,
+        None if !cfg!(target_os = "macos") => data_dir.join("mounts"),
         None => std::env::var_os("HOME")
             .map(|home| PathBuf::from(home).join("ferrocode"))
             .ok_or_else(|| "HOME is not set; pass --mount-root".to_string())?,
     };
-    let pages = allowed_pages(&options.origins)?;
+    let pages = match option_env!("FERROCODE_EDITOR_ORIGIN") {
+        Some(origin) => {
+            let page = parse_page(origin)?;
+            if !origin.starts_with("https://") || page.origin != origin || page.local {
+                return Err("Build requires an exact public HTTPS editor origin".into());
+            }
+            vec![page]
+        }
+        None => allowed_pages(&options.origins)?,
+    };
 
     let (out, _) = broadcast::channel(4096);
     let app = Arc::new(App {
         port: options.port,
         pages,
-        secret,
+        access,
         artifacts: ArtifactStore::open(&cache_dir.join("artifacts"))?,
         cache_dir,
+        data_dir,
         mount_root,
+        standard_folders: options.standard_folders,
         idle_unmount: options.idle_unmount,
         common,
         exe,
         bin_dir,
         socket_path,
-        out: out.clone(),
+        out,
         sessions: RwLock::new(HashMap::new()),
         switching: tokio::sync::Mutex::new(()),
         started_from: access::started_from(),
     });
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", app.port))
+    Ok(app)
+}
+
+pub async fn serve(options: ServeOptions, common: Common) -> Result<(), String> {
+    // Reserve the port before replacing the CLI in a running helper's cache.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", options.port))
         .await
         .map_err(|e| {
             format!(
                 "could not listen on 127.0.0.1:{}: {e} (is another ferrocoded running?)",
-                app.port
+                options.port
             )
         })?;
-    crate::logging::forward_to(out);
+    let app = prepare_app(options, common)?;
+    let ipc_listener = ipc::bind(&app.socket_path)?;
+    crate::logging::forward_to(app.out.clone());
 
     let ipc_app = Arc::clone(&app);
     let ipc_task = tokio::spawn(ipc::serve(ipc_listener, move |request| {
@@ -691,10 +773,18 @@ pub async fn serve(options: ServeOptions, common: Common) -> Result<(), String> 
             );
         }
     }
+    #[cfg(unix)]
     log::info!(
         "repositories are mounted under {}",
         app.mount_root.display()
     );
+    log::info!(
+        "working directories are kept under {}",
+        app.data_dir.display()
+    );
+    if app.standard_folders || std::env::var_os("FERROCODE_STANDARD_FOLDERS").is_some() {
+        log::info!("repositories are opened as plain Git working directories (--standard-folders)");
+    }
     if let Some(from) = &app.started_from {
         log::info!(
             "started from {from}: what the terminal may read is decided by macOS's privacy \
@@ -705,23 +795,23 @@ pub async fn serve(options: ServeOptions, common: Common) -> Result<(), String> 
         "downloads, changed files and stored builds are kept in {}",
         app.cache_dir.display()
     );
-    // Printed, not logged: log lines are also shown in connected editors.
-    eprintln!(
-        "\nTo connect the editor, open it once with this address (it remembers the pairing):\n\n{}\n\nPress Ctrl+C to stop.\n",
-        pairing_addresses(&app.pages, app.port, &app.secret)
-    );
-
-    let router = Router::new()
-        .route("/", get(|| async { "ferrocode helper\n" }))
-        .route("/ws", get(ws_handler))
-        .route("/artifacts/{id}", get(download))
-        .with_state(Arc::clone(&app));
+    let (stop, stopping) = tokio::sync::oneshot::channel();
+    app.access.control(stop);
+    eprintln!("Open Terminal in the editor and request a code on port {}. Only enter a code if the origin and request match. Type revoke <id> or revoke all to disconnect browsers.", app.port);
+    let router = routes(app.clone());
+    #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
     let shutdown = async move {
         tokio::select! {
+            Ok(()) = stopping => log::info!("companion requested shutdown"),
             _ = tokio::signal::ctrl_c() => log::info!("Ctrl+C received"),
-            _ = terminate.recv() => log::info!("asked to terminate"),
+            _ = async {
+                #[cfg(unix)]
+                terminate.recv().await;
+                #[cfg(not(unix))]
+                std::future::pending::<()>().await;
+            } => log::info!("asked to terminate"),
         }
     };
     let served = tokio::select! {
@@ -735,6 +825,7 @@ pub async fn serve(options: ServeOptions, common: Common) -> Result<(), String> 
         close_session(&app, &key, "the helper is stopping", false).await;
     }
     ipc_task.abort();
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&app.socket_path);
     log::info!("stopped");
     served
@@ -754,7 +845,7 @@ async fn handle_ipc(app: &Arc<App>, request: Request) -> IpcResponse {
     };
     match request {
         Request::Credential { protocol, host, .. } => {
-            let repo_url = &session.workspace.git_url;
+            let repo_url = session.workspace.git_url();
             match session.workspace.token() {
                 Some(token) if token_is_for(repo_url, &protocol, &host) => {
                     log::info!(
@@ -789,9 +880,11 @@ async fn handle_ipc(app: &Arc<App>, request: Request) -> IpcResponse {
             let workspace = &session.workspace;
             let head = workspace.head();
             let origin = Origin {
-                repo: format!("{}/{}", workspace.owner, workspace.repo),
-                branch: head.branch.unwrap_or_else(|| workspace.branch.clone()),
-                modified: workspace.store.is_dirty(&workspace.folder).await,
+                repo: format!("{}/{}", workspace.owner(), workspace.repo()),
+                branch: head
+                    .branch
+                    .unwrap_or_else(|| workspace.branch().to_string()),
+                modified: workspace.is_dirty().await,
                 commit: head.sha,
             };
             match app.artifacts.register(&staged, &name, origin) {
@@ -846,15 +939,24 @@ async fn close_session(app: &Arc<App>, key: &str, reason: &str, already_unmounte
     for task in &session.tasks {
         task.abort();
     }
-    {
+    let outputs = {
         let _opening = session.shells.opening.lock().await;
-        session.shells.end_all();
-    }
+        session.shells.end_all()
+    };
     let _ = session.out.send(ServerMsg::Closed {
         reason: reason.to_string(),
     });
-    // Give the shells a moment to go, or the folder is busy.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let drain = async {
+        for output in outputs {
+            output.wait_for_end().await;
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(5), drain)
+        .await
+        .is_err()
+    {
+        log::warn!("timed out waiting for shells to leave {key}");
+    }
     session.syncer.save();
     session.workspace.close(already_unmounted).await;
 }
@@ -864,7 +966,10 @@ enum OpenOutcome {
     Session(Arc<Session>),
     /// The repository is mounted on another branch; the editor is asked
     /// whether to switch the folder, and re-sends its open with force.
-    BranchInUse { branch: String, folder: String },
+    BranchInUse {
+        branch: String,
+        folder: String,
+    },
 }
 
 /// The command running in a session's shell, if one is.
@@ -874,7 +979,11 @@ fn session_command(session: &Session) -> Option<String> {
 
 /// The command running in a folder's shell, if one is.
 fn shell_command(term: &SharedTerm) -> Option<String> {
-    term.terminal.get().and_then(|shell| shell.running_command())
+    term.terminal.get().and_then(|shell| {
+        shell
+            .running_command()
+            .or_else(|| cfg!(windows).then(|| "an unverified foreground task".into()))
+    })
 }
 
 /// Unmounts folders nobody is looking at: no editor attached to the
@@ -894,8 +1003,8 @@ fn reap_idle_folders(app: Arc<App>, session: Arc<Session>, idle: Duration) {
             if !mounted {
                 return;
             }
-            let busy = session.editors.load(Ordering::SeqCst) > 0
-                || session_command(&session).is_some();
+            let busy =
+                session.editors.load(Ordering::SeqCst) > 0 || session_command(&session).is_some();
             if busy {
                 idle_since = None;
                 continue;
@@ -953,7 +1062,17 @@ async fn open_session(
     let plain = ["https://", "http://", "file://"]
         .iter()
         .any(|scheme| request.git_url.starts_with(scheme));
-    if !plain || request.git_url.contains(char::is_whitespace) {
+    if !plain
+        || request.git_url.contains(char::is_whitespace)
+        || request.git_url.contains(['\\', '?', '#'])
+        || request.git_url.split_once("://").is_none_or(|(_, rest)| {
+            rest.split('/')
+                .next()
+                .is_none_or(|host| host == "." || host == ".." || host.contains('@'))
+        })
+        || (option_env!("FERROCODE_EDITOR_ORIGIN").is_some()
+            && !request.git_url.starts_with("https://"))
+    {
         return Err(format!(
             "\"{}\" is not a repository address this helper will use",
             request.git_url
@@ -963,12 +1082,12 @@ async fn open_session(
     let key = format!("{}/{}", request.owner, request.repo);
     if let Some(session) = app.session(&key) {
         let workspace = &session.workspace;
-        if workspace.git_url != request.git_url || workspace.api_base != request.api_base {
+        if workspace.git_url() != request.git_url || workspace.api_base() != request.api_base {
             return Err(format!(
                 "{key} is already mounted from a different Git remote. Close that mount first."
             ));
         }
-        let same_branch = workspace.branch == request.branch;
+        let same_branch = workspace.branch() == request.branch.as_str();
         let same_token = workspace.token() == request.github_token.as_deref();
         if same_branch && same_token {
             log::info!(
@@ -977,7 +1096,6 @@ async fn open_session(
             );
             if let Some(identity) = &request.identity {
                 if let Err(error) = workspace
-                    .store
                     .set_identity(&identity.name, &identity.email)
                     .await
                 {
@@ -1007,8 +1125,8 @@ async fn open_session(
             // The folder is this repository on another branch; whoever is
             // looking at it is asked before it is switched.
             return Ok(OpenOutcome::BranchInUse {
-                branch: workspace.branch.clone(),
-                folder: workspace.folder.display().to_string(),
+                branch: workspace.branch().to_string(),
+                folder: workspace.folder().display().to_string(),
             });
         } else {
             close_session(
@@ -1021,28 +1139,31 @@ async fn open_session(
         }
     }
 
-    let (workspace, feeds) = Workspace::open(OpenParams {
-        owner: request.owner.clone(),
-        repo: request.repo.clone(),
-        git_url: request.git_url,
-        api_base: request.api_base,
-        token: request.github_token,
-        branch: Some(request.branch),
-        head_sha: Some(request.head_sha),
-        items: Some(tree_items(request.tree)),
-        cache_dir: app.cache_dir.clone(),
-        // One folder per repository, under its owner's name.
-        folder: app.mount_root.join(&request.owner).join(&request.repo),
-        read_ahead: app.common.read_ahead(),
-        attr_cache_secs: app.common.attr_cache_secs,
-        prefetch: app.common.prefetch,
-        identity: request
-            .identity
-            .map(|identity| (identity.name, identity.email)),
-    })
+    let (workspace, feeds) = open_backend(
+        app,
+        OpenParams {
+            owner: request.owner.clone(),
+            repo: request.repo.clone(),
+            git_url: request.git_url,
+            api_base: request.api_base,
+            token: request.github_token,
+            branch: Some(request.branch),
+            head_sha: Some(request.head_sha),
+            items: Some(tree_items(request.tree)),
+            cache_dir: app.cache_dir.clone(),
+            // One folder per repository, under its owner's name.
+            folder: app.mount_root.join(&request.owner).join(&request.repo),
+            read_ahead: app.common.read_ahead(),
+            attr_cache_secs: app.common.attr_cache_secs,
+            prefetch: app.common.prefetch,
+            identity: request
+                .identity
+                .map(|identity| (identity.name, identity.email)),
+            data_dir: app.data_dir.clone(),
+        },
+    )
     .await?;
-    let workspace = Arc::new(workspace);
-    if let Err(error) = workspace.store.set_credential_helper(&app.exe).await {
+    if let Err(error) = workspace.set_credential_helper(&app.exe).await {
         log::warn!("git in the folder will not be able to use the GitHub token: {error}");
     }
     // What concerns this repository goes to the editors attached to it,
@@ -1082,7 +1203,7 @@ async fn open_session(
         if still_mounted {
             log::warn!(
                 "{} was unmounted from outside the helper",
-                watched.folder.display()
+                watched.folder().display()
             );
             close_session(&watcher_app, &watched_key, "the folder was unmounted", true).await;
         }
@@ -1109,41 +1230,79 @@ async fn open_session(
 
 // ---- HTTP -------------------------------------------------------------------------
 
-#[derive(serde::Deserialize)]
-struct Auth {
-    #[serde(default)]
-    token: String,
+fn check<'a>(app: &App, headers: &'a HeaderMap) -> Result<&'a str, StatusCode> {
+    if headers.get_all(header::HOST).iter().count() != 1
+        || headers.get_all(header::ORIGIN).iter().count() != 1
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let host = headers[header::HOST]
+        .to_str()
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let origin = headers[header::ORIGIN]
+        .to_str()
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    if host != format!("127.0.0.1:{}", app.port) && host != format!("localhost:{}", app.port)
+        || !app.pages.iter().any(|p| p.origin == origin)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(origin)
 }
 
-/// Refuses requests that did not come to this machine by its own name
-/// (a web page that points its own domain name at 127.0.0.1) or that lack
-/// the pairing secret.
-fn check(app: &App, headers: &HeaderMap, auth: &Auth) -> Result<(), (StatusCode, &'static str)> {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    if host != format!("127.0.0.1:{}", app.port) && host != format!("localhost:{}", app.port) {
-        return Err((StatusCode::FORBIDDEN, "wrong host\n"));
-    }
-    if !same(&auth.token, &app.secret) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "wrong or missing pairing secret\n",
-        ));
-    }
-    Ok(())
+async fn pair_handler(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let Ok(origin) = check(&app, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    upgrade
+        .max_message_size(2048)
+        .max_frame_size(2048)
+        .on_upgrade(move |ws| async move {
+            let Ok(_slot) = app.access.slots.try_acquire() else {
+                return;
+            };
+            app.access.handshake(ws, origin).await;
+        })
+}
+
+async fn preflight(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let Ok(origin) = check(&app, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    (
+        StatusCode::NO_CONTENT,
+        [
+            ("access-control-allow-origin", origin),
+            ("access-control-allow-methods", "GET"),
+            ("access-control-allow-headers", "Authorization"),
+            ("access-control-allow-private-network", "true"),
+            ("vary", "Origin"),
+        ],
+    )
+        .into_response()
 }
 
 async fn download(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
-    Query(auth): Query<Auth>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(refusal) = check(&app, &headers, &auth) {
-        return refusal.into_response();
-    }
+    let Ok(origin) = check(&app, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let Some(mut lease) = app.access.take(origin, &format!("download/{id}"), token) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
     let Some((artifact, path)) = app.artifacts.find(&id) else {
         return (StatusCode::NOT_FOUND, "no such build\n").into_response();
     };
@@ -1173,54 +1332,54 @@ async fn download(
     Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_LENGTH, artifact.size)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::VARY, "Origin")
         .header(
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{name}\""),
         )
         .header("X-Content-Type-Options", "nosniff")
-        .body(Body::from_stream(tokio_util::io::ReaderStream::new(file)))
+        .body(Body::from_stream(
+            tokio_util::io::ReaderStream::new(file).take_until(async move {
+                let _ = lease.changed().await;
+            }),
+        ))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn ws_handler(
     State(app): State<Arc<App>>,
-    Query(auth): Query<Auth>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if let Err(refusal) = check(&app, &headers, &auth) {
-        log::warn!("refused a connection: {}", refusal.1.trim());
-        return refusal.into_response();
-    }
-    // Browsers always say which page is connecting. Programs on this
-    // machine do not, and they could read the secret file anyway.
-    if let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    {
-        if !app.pages.iter().any(|page| page.origin == origin) {
-            log::warn!("refused a connection from the page {origin}; allow it with --allow-origin if it is yours");
-            return (
-                StatusCode::FORBIDDEN,
-                "this page is not allowed to connect\n",
-            )
-                .into_response();
-        }
-    }
+    let Ok(origin) = check(&app, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(protocol) = headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|h| h.to_str().ok())
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(ticket) = protocol.strip_prefix("ferrocode.") else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(lease) = app.access.take(origin, "ws", ticket) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
     upgrade
+        .protocols([protocol.to_owned()])
         .max_message_size(256 * 1024 * 1024)
         .max_frame_size(256 * 1024 * 1024)
-        .on_upgrade(move |socket| connection(app, socket))
+        .on_upgrade(move |socket| connection(app, socket, lease))
 }
 
 // ---- one editor -------------------------------------------------------------------
 
 /// Passes what concerns one repository on to one editor, for as long as
 /// the editor is attached to it.
-async fn feed(
-    mut receiver: broadcast::Receiver<ServerMsg>,
-    to: mpsc::UnboundedSender<ServerMsg>,
-) {
+async fn feed(mut receiver: broadcast::Receiver<ServerMsg>, to: mpsc::UnboundedSender<ServerMsg>) {
     loop {
         match receiver.recv().await {
             Ok(message) => {
@@ -1229,9 +1388,7 @@ async fn feed(
                 }
             }
             Err(broadcast::error::RecvError::Lagged(missed)) => {
-                log::warn!(
-                    "an editor is not keeping up; {missed} message(s) to it were dropped"
-                );
+                log::warn!("an editor is not keeping up; {missed} message(s) to it were dropped");
             }
             Err(broadcast::error::RecvError::Closed) => return,
         }
@@ -1254,11 +1411,35 @@ struct Connection {
     session_feed: Option<JoinHandle<()>>,
 }
 
-async fn connection(app: Arc<App>, socket: WebSocket) {
+async fn connection(app: Arc<App>, socket: WebSocket, mut lease: crate::pairing::Lease) {
+    let mut writing = lease.clone();
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     log::info!("editor {number} connected");
     let (mut sink, mut stream) = socket.split();
+    // Keep listening while Git is waiting on a network fetch. Cancelling
+    // setup, revocation and navigating away all drop this connection's guard.
+    let (guard, client) = watch::channel(());
+    let (incoming, mut frames) = mpsc::channel(2);
+    let mut reading = lease.clone();
+    let reader = tokio::spawn(async move {
+        loop {
+            let frame = tokio::select! {
+                _=reading.changed()=>break,
+                frame=stream.next()=>frame,
+            };
+            match frame {
+                Some(Ok(Message::Text(text))) => {
+                    if incoming.send(text).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                _ => {}
+            }
+        }
+        drop(guard);
+    });
     let (direct, mut direct_rx) = mpsc::unbounded_channel::<ServerMsg>();
     let (term_out, mut term_rx) = mpsc::channel::<ServerMsg>(WAITING_OUTPUT);
     let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<()>();
@@ -1274,6 +1455,8 @@ async fn connection(app: Arc<App>, socket: WebSocket) {
     let writer = tokio::spawn(async move {
         loop {
             let message = tokio::select! {
+                biased;
+                _=writing.changed()=>break,
                 message = direct_rx.recv() => match message {
                     Some(message) => {
                         // The attached repository's messages arrive this way;
@@ -1317,16 +1500,18 @@ async fn connection(app: Arc<App>, socket: WebSocket) {
     };
     loop {
         tokio::select! {
-            frame = stream.next() => match frame {
-                Some(Ok(Message::Text(text))) => match serde_json::from_str::<ClientMsg>(&text) {
+            biased;
+            _=lease.changed()=>break,
+            frame = frames.recv() => match frame {
+                Some(text) => match serde_json::from_str::<ClientMsg>(&text) {
+                    Ok(message @ ClientMsg::Open {..}) => standard::OPEN_CLIENT.scope(client.clone(),connection.handle(message)).await,
                     Ok(message) => connection.handle(message).await,
                     Err(error) => {
                         log::warn!("editor {number} sent something unreadable: {error}");
                         connection.fail("understanding a message", error.to_string());
                     }
                 },
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                Some(Ok(_)) => {}
+                None => break,
             },
             Some(()) = closed_rx.recv() => {
                 // A queued close from a previous mount cannot detach a new one.
@@ -1345,6 +1530,7 @@ async fn connection(app: Arc<App>, socket: WebSocket) {
     }
     connection.detach();
     drop(connection);
+    reader.abort();
     writer.abort();
 }
 
@@ -1462,7 +1648,7 @@ impl Connection {
         };
         let (app, direct, session) = (Arc::clone(&self.app), self.direct.clone(), session);
         tokio::spawn(async move {
-            match artifacts::publish(&session.workspace.api_base, &token, &artifact, &path).await {
+            match artifacts::publish(session.workspace.api_base(), &token, &artifact, &path).await {
                 Ok(url) => {
                     app.artifacts.set_published(&artifact.id, &url);
                     let _ = session.out.send(ServerMsg::ArtifactPublished {
@@ -1487,7 +1673,7 @@ impl Connection {
     /// The shell behind this editor's terminal `id`.
     fn shell(&self, id: u32) -> Option<&Terminal> {
         let view = self.showing.as_ref()?;
-        if view.id != id || view.term.output.has_ended() {
+        if view.id != id || !view.term.available() {
             return None;
         }
         view.term.terminal.get()
@@ -1549,17 +1735,27 @@ impl Connection {
     ) -> Result<(), String> {
         let workspace = &session.workspace;
         let app = &self.app;
-        let target_dir = app
-            .cache_dir
-            .join("targets")
-            .join(&workspace.owner)
-            .join(&workspace.repo);
-        let _ = std::fs::create_dir_all(&target_dir);
-        let _ = std::fs::create_dir_all(app.artifacts.staging_dir());
-        let path = match std::env::var("PATH") {
-            Ok(path) => format!("{}:{path}", app.bin_dir.display()),
-            Err(_) => app.bin_dir.display().to_string(),
+        let target_dir = if workspace.builds_stay_in_folder() {
+            // A plain working directory builds in place, where the
+            // repository's ignore rules already cover it.
+            workspace.folder().join("target")
+        } else {
+            let dir = app
+                .cache_dir
+                .join("targets")
+                .join(workspace.owner())
+                .join(workspace.repo());
+            let _ = std::fs::create_dir_all(&dir);
+            dir
         };
+        let _ = std::fs::create_dir_all(app.artifacts.staging_dir());
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(app.bin_dir.clone()).chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap_or(inherited)
+        .to_string_lossy()
+        .into_owned();
         let mut set: Vec<(String, String)> = ISOLATION
             .iter()
             // In a terminal, git may ask for a password.
@@ -1584,16 +1780,17 @@ impl Connection {
             ),
             (
                 "FERROCODE_REPO".to_string(),
-                format!("{}/{}", workspace.owner, workspace.repo),
+                format!("{}/{}", workspace.owner(), workspace.repo()),
             ),
         ]);
         let banner = format!(
-            "\x1b[2m{}/{} on {} · files download as they are read · git here ignores ~/.gitconfig\r\n\
+            "\x1b[2m{}/{} on {} · {} · git here ignores ~/.gitconfig\r\n\
              cargo builds into {}\r\n\
              keep a built file with: ferro store <file>\x1b[0m\r\n",
-            workspace.owner,
-            workspace.repo,
-            workspace.branch,
+            workspace.owner(),
+            workspace.repo(),
+            workspace.branch(),
+            workspace.banner_line(),
             target_dir.display()
         );
         term.output.push(banner.as_bytes());
@@ -1603,7 +1800,7 @@ impl Connection {
         // the folder, which those threads serve.
         let (number, folder, output) = (
             term.number,
-            workspace.folder.clone(),
+            workspace.folder().to_path_buf(),
             Arc::clone(&term.output),
         );
         let spawned = tokio::task::spawn_blocking(move || {
@@ -1634,7 +1831,7 @@ impl Connection {
             self.direct.clone(),
         );
         tokio::spawn(async move {
-            let folder = session.workspace.folder.clone();
+            let folder = session.workspace.folder().to_path_buf();
             let mut answer = access::try_reading(&folder);
             let reading = match tokio::time::timeout(SLOW_ANSWER, &mut answer).await {
                 Ok(reading) => reading,
@@ -1681,8 +1878,11 @@ impl Connection {
     /// be read: above the first prompt when that is known by now, and as
     /// soon as it is found out otherwise.
     async fn warn_if_unreadable(&self, session: &Session, term: &Arc<SharedTerm>) {
-        let notice =
-            access::refusal(self.app.started_from.as_deref(), &session.workspace.folder).terminal;
+        let notice = access::refusal(
+            self.app.started_from.as_deref(),
+            &session.workspace.folder(),
+        )
+        .terminal;
         let mut reading = session.reading.subscribe();
         let known = tokio::time::timeout(NOTICE_WAIT, reading.wait_for(Option::is_some))
             .await
@@ -1719,13 +1919,17 @@ impl Connection {
                     return;
                 };
                 let (owner, repo) = (
-                    session.workspace.owner.clone(),
-                    session.workspace.repo.clone(),
+                    session.workspace.owner().to_string(),
+                    session.workspace.repo().to_string(),
                 );
                 log::info!(
                     "searching {owner}/{repo}'s folder for {query:?} \
                      (case {}, whole word {})",
-                    if case_sensitive { "sensitive" } else { "insensitive" },
+                    if case_sensitive {
+                        "sensitive"
+                    } else {
+                        "insensitive"
+                    },
                     if whole_word { "yes" } else { "no" }
                 );
                 session.search.store(id, Ordering::Relaxed);
@@ -1737,6 +1941,31 @@ impl Connection {
                 if let Some(session) = self.session("stopping a search") {
                     session.search.store(0, Ordering::Relaxed);
                 }
+            }
+            ClientMsg::Preview {
+                owner,
+                repo,
+                git_url,
+            } => {
+                if !safe_name(&owner) || !safe_name(&repo) {
+                    self.fail("opening the repository", "Invalid repository name");
+                    return;
+                }
+                let standard =
+                    crate::backend::workspace_dir(&self.app.data_dir, &git_url, &owner, &repo);
+                let folder = if cfg!(target_os = "macos")
+                    && !self.app.standard_folders
+                    && std::env::var_os("FERROCODE_STANDARD_FOLDERS").is_none()
+                {
+                    format!(
+                        "{} (on demand) or {} (full checkout)",
+                        self.app.mount_root.join(&owner).join(&repo).display(),
+                        standard.display()
+                    )
+                } else {
+                    standard.display().to_string()
+                };
+                let _ = self.direct.send(ServerMsg::Destination { git_url, folder });
             }
             ClientMsg::Ping => {
                 let _ = self.direct.send(ServerMsg::Pong);
@@ -1779,9 +2008,12 @@ impl Connection {
                 };
                 let app = Arc::clone(&self.app);
                 let switching = app.switching.lock().await;
+                if standard::check_client().is_err() {
+                    return;
+                }
                 if self.attached_session().is_some_and(|s| {
-                    s.workspace.owner == request.owner
-                        && s.workspace.repo == request.repo
+                    s.workspace.owner() == request.owner
+                        && s.workspace.repo() == request.repo
                         && s.workspace.token() != request.github_token.as_deref()
                 }) {
                     // This editor can replace its own credentials. Detach
@@ -1793,13 +2025,16 @@ impl Connection {
                 }
                 match open_session(&app, request, force).await {
                     Ok(OpenOutcome::Session(session)) => {
+                        if standard::check_client().is_err() {
+                            return;
+                        }
                         self.attach(&session);
                         drop(switching);
                         let workspace = &session.workspace;
                         let head = workspace.head();
                         let _ = self.direct.send(ServerMsg::Opened {
-                            folder: workspace.folder.display().to_string(),
-                            branch: workspace.branch.clone(),
+                            folder: workspace.folder().display().to_string(),
+                            branch: workspace.branch().to_string(),
                             head_sha: head.sha.clone(),
                         });
                         let _ = self.direct.send(ServerMsg::GitHead {
@@ -1856,8 +2091,8 @@ impl Connection {
                     if !force {
                         if let Some(command) = session_command(&session) {
                             let (owner, repo) = (
-                                session.workspace.owner.clone(),
-                                session.workspace.repo.clone(),
+                                session.workspace.owner().to_string(),
+                                session.workspace.repo().to_string(),
                             );
                             log::info!(
                                 "\"{command}\" is running in {owner}/{repo}'s shell; \
@@ -1880,7 +2115,7 @@ impl Connection {
                     return;
                 };
                 let bytes = content.as_ref().map(String::as_bytes);
-                match session.workspace.fs.apply_edit(&path, bytes) {
+                match session.workspace.edit(&path, bytes).await {
                     Ok(changed) => {
                         session.syncer.note_editor(&path, bytes);
                         if changed {
@@ -1903,7 +2138,7 @@ impl Connection {
                 let Some(session) = self.session("discarding a change in the folder") else {
                     return;
                 };
-                match session.workspace.fs.revert(&path) {
+                match session.workspace.revert(&path).await {
                     Ok(()) => {
                         session.syncer.forget(&path);
                         log::debug!("editor → folder: {path} put back to the commit's version");
@@ -1955,7 +2190,11 @@ impl Connection {
                 // A command running in the shell is only ended when whoever
                 // is looking says to; the editor asks and closes again.
                 if !force {
-                    let busy = self.shell(id).and_then(Terminal::running_command);
+                    let busy = self.shell(id).and_then(|shell| {
+                        shell.running_command().or_else(|| {
+                            cfg!(windows).then(|| "an unverified foreground task".into())
+                        })
+                    });
                     if let Some(command) = busy {
                         log::info!(
                             "\"{command}\" is running in terminal {id}; \
@@ -1986,19 +2225,6 @@ impl Connection {
             ClientMsg::ArtifactPublish { id } => self.publish_artifact(id).await,
         }
     }
-}
-
-/// What to open to pair the editor with this helper: one address for each
-/// place the editor is served, the ones asked for with `--allow-origin`
-/// first. `localhost` and `127.0.0.1` are the same page, so only the first
-/// is shown.
-fn pairing_addresses(pages: &[Page], port: u16, secret: &str) -> String {
-    pages
-        .iter()
-        .filter(|page| page.address != DEFAULT_PAGES[1])
-        .map(|page| format!("    {}#helper={port}:{secret}", page.address))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[cfg(test)]
@@ -2158,40 +2384,53 @@ mod tests {
         let split = Shells::new(broadcast::channel(16).0);
         let a = start(&orbity, &root.join("orbity"));
         let b = start(&orbity, &root.join("orbity"));
-        let mut viewer = a.output.follow();
-        a.terminal
-            .get()
+        let (set, probe, again) = if cfg!(unix) {
+            (
+                "WHERE=first; echo result-$WHERE-${PWD##*/}\n",
+                "echo result-${WHERE:-fresh}-${PWD##*/}\n",
+                "echo again-$WHERE-${PWD##*/}\n",
+            )
+        } else if ferrocode_native::shell::Shell::pick()
             .unwrap()
-            .input(b"WHERE=first; echo result-$WHERE-${PWD##*/}\n");
+            .name()
+            .eq_ignore_ascii_case("cmd.exe")
+        {
+            (
+                "set FERRO_TEST=first\rfor %i in (.) do @echo result-%FERRO_TEST%-%~nxi\r",
+                "if not defined FERRO_TEST set FERRO_TEST=fresh\rfor %i in (.) do @echo result-%FERRO_TEST%-%~nxi\r",
+                "for %i in (.) do @echo again-%FERRO_TEST%-%~nxi\r",
+            )
+        } else {
+            (
+                "$env:FERRO_TEST='first'; echo ('result-'+$env:FERRO_TEST+'-'+(Split-Path -Leaf $PWD))\r",
+                "if (!$env:FERRO_TEST) {$env:FERRO_TEST='fresh'}; echo ('result-'+$env:FERRO_TEST+'-'+(Split-Path -Leaf $PWD))\r",
+                "echo ('again-'+$env:FERRO_TEST+'-'+(Split-Path -Leaf $PWD))\r",
+            )
+        };
+        let mut viewer = a.output.follow();
+        a.terminal.get().unwrap().input(set.as_bytes());
         expect(&mut viewer, "result-first-orbity").await;
         drop(viewer);
         let mut b_reader = b.output.follow();
-        b.terminal
-            .get()
-            .unwrap()
-            .input(b"echo result-${WHERE:-fresh}-${PWD##*/}\n");
+        b.terminal.get().unwrap().input(probe.as_bytes());
         expect(&mut b_reader, "result-fresh-orbity").await;
         let c = start(&split, &root.join("splitproxy"));
         let mut split_reader = c.output.follow();
-        c.terminal
-            .get()
-            .unwrap()
-            .input(b"echo result-${WHERE:-fresh}-${PWD##*/}\n");
+        c.terminal.get().unwrap().input(probe.as_bytes());
         expect(&mut split_reader, "result-fresh-splitproxy").await;
         let (rejoined, fresh) = orbity.select(TermTarget::Join(a.number)).unwrap();
         assert!(!fresh);
         let mut second_browser = rejoined.output.follow();
         expect(&mut second_browser, "result-first-orbity").await;
         b.end();
-        rejoined
-            .terminal
-            .get()
-            .unwrap()
-            .input(b"echo again-$WHERE-${PWD##*/}\n");
+        rejoined.terminal.get().unwrap().input(again.as_bytes());
         expect(&mut second_browser, "again-first-orbity").await;
         assert!(!c.output.has_ended());
-        orbity.end_all();
-        split.end_all();
+        for output in orbity.end_all().into_iter().chain(split.end_all()) {
+            tokio::time::timeout(Duration::from_secs(8), output.wait_for_end())
+                .await
+                .unwrap();
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2372,17 +2611,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pairing_address_is_given_for_each_place_the_editor_is_served() {
-        let local = allowed_pages(&[]).unwrap();
-        assert_eq!(
-            pairing_addresses(&local, 7717, "s3cret"),
-            "    http://localhost:8080/#helper=7717:s3cret"
-        );
-
-        let hosted = allowed_pages(&["https://you.github.io/ferrocode".to_string()]).unwrap();
-        assert_eq!(
-            pairing_addresses(&hosted, 7000, "s3cret"),
-            "    https://you.github.io/ferrocode/#helper=7000:s3cret\n    http://localhost:8080/#helper=7000:s3cret"
-        );
+    fn production_origins_cannot_be_wildcards() {
+        assert!(parse_page("https://*.example.com").is_err());
     }
 }

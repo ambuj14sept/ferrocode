@@ -19,7 +19,18 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-use crate::fs::IndexEntry;
+/// One line of git's index: a file of the commit, and what the folder
+/// reports for it if it is untouched (so git need not read it to know).
+#[derive(Debug, Clone)]
+pub struct IndexEntry {
+    pub path: String,
+    pub sha: String,
+    /// Git's mode: 0o100644, 0o100755, 0o120000 or 0o160000.
+    pub mode: u32,
+    /// `(size, modified seconds, file id)` when the folder still shows the
+    /// commit's version; `None` when it was changed, so git must look.
+    pub untouched: Option<(u64, u32, u64)>,
+}
 
 pub struct GitStore {
     dir: PathBuf,
@@ -97,7 +108,7 @@ pub fn base64(input: &[u8]) -> String {
 /// `git` the user types there behaves the same on every machine.
 pub const ISOLATION: [(&str, &str); 4] = [
     // No ~/.gitconfig and no $XDG_CONFIG_HOME/git/config.
-    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" }),
     // No /etc/gitconfig (on macOS this is where the keychain credential
     // helper is switched on).
     ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -924,8 +935,7 @@ impl BlobReader {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64, http_origin, index_bytes, is_loopback, sha1, token_is_for};
-    use crate::fs::IndexEntry;
+    use super::{base64, http_origin, index_bytes, is_loopback, sha1, token_is_for, IndexEntry};
 
     #[test]
     fn index_has_git_layout() {

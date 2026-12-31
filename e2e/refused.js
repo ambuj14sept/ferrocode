@@ -99,12 +99,11 @@ async function until(what, probe, timeout = 30000) {
   const helperLog = fs.openSync(logPath, 'w');
   const helper = spawn(
     RESTRICT,
-    ['-p', restriction, HELPER, 'serve', '--port', String(helperPort), '--cache-dir', path.join(root, 'cache'), '--mount-root', path.join(root, 'mnt'), '--log-level', 'debug', ...ALLOW_PAGE],
-    { env: { ...process.env, SHELL: '/bin/sh' }, stdio: ['ignore', 'ignore', helperLog] },
+    ['-p', restriction, HELPER, 'serve', '--port', String(helperPort), '--cache-dir', path.join(root, 'cache'), '--data-dir', path.join(root, 'data'), '--mount-root', path.join(root, 'mnt'), '--log-level', 'debug', ...ALLOW_PAGE],
+    { env: { ...process.env, SHELL: '/bin/sh' }, stdio: ['pipe', 'pipe', helperLog] },
   );
   const API = `http://127.0.0.1:${apiPort}`;
-  const secretFile = path.join(root, 'cache', 'pairing-secret');
-  const secret = await until('the helper to start', () => (fs.existsSync(secretFile) ? fs.readFileSync(secretFile, 'utf8').trim() : null));
+  const pairBrowser = require('./pair')(helper, APP, helperPort);
   await until('the API to start', () => fetch(`${API}/repos/demo/site`).then((r) => r.ok, () => false));
 
   const browser = await puppeteer.launch({
@@ -121,7 +120,8 @@ async function until(what, probe, timeout = 30000) {
 
   let failed = null;
   try {
-    await page.goto(`${APP}#helper=${helperPort}:${secret}`, { waitUntil: 'networkidle2' });
+    page.on('dialog', dialog => dialog.accept());
+    await pairBrowser(page);
     await page.waitForSelector('.welcome');
     await until('the helper connection', async () => (await text('.statusbar')).includes('Terminal: connected'));
     await page.click('.welcome .btn-primary');

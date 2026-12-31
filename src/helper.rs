@@ -30,9 +30,16 @@ use crate::state::{AppState, FolderGit, HelperStatus, SearchStatus, ToastKind, W
 
 #[wasm_bindgen(module = "/js/helper_bridge.js")]
 extern "C" {
-    fn take_pairing() -> String;
+    fn saved_port() -> u16;
+    fn forget_port(port: u16);
+    fn launch_helper();
+    fn submit_code(code: &str) -> bool;
+    pub fn installers(element: &web_sys::HtmlElement, protocol: u32);
+    #[wasm_bindgen(catch)]
+    async fn download_build(id: &str, name: &str) -> Result<(), JsValue>;
     fn ws_connect(
-        url: &str,
+        port: u16,
+        protocol: u32,
         on_open: &Closure<dyn FnMut()>,
         on_message: &Closure<dyn FnMut(String)>,
         on_close: &Closure<dyn FnMut(bool, String)>,
@@ -60,19 +67,13 @@ pub fn set_terminal_theme(json: &str) -> u32 {
     term_theme(json)
 }
 
-const PAIRING_KEY: &str = "ferrocode.helper";
-/// Seconds to wait before each reconnection attempt; the last one repeats.
 const RETRY_SECS: [u64; 5] = [2, 4, 8, 15, 30];
-
-#[derive(Clone)]
-struct Pairing {
-    port: u16,
-    secret: String,
-}
 
 #[derive(Default)]
 struct Conn {
-    pairing: Option<Pairing>,
+    port: Option<u16>,
+    approved: std::collections::HashSet<String>,
+    preview: Option<String>,
     /// The helper has greeted us on the current connection.
     welcomed: bool,
     /// Failed attempts since the last successful connection.
@@ -105,30 +106,6 @@ struct Callbacks {
 thread_local! {
     static CONN: RefCell<Conn> = RefCell::new(Conn::default());
     static CALLBACKS: RefCell<Option<Callbacks>> = const { RefCell::new(None) };
-}
-
-fn local_storage() -> Option<web_sys::Storage> {
-    web_sys::window()?.local_storage().ok()?
-}
-
-/// Accepts `<port>:<secret>` or anything ending in `#helper=<port>:<secret>`
-/// (the address the helper prints).
-fn parse_pairing(input: &str) -> Result<Pairing, String> {
-    let text = input.trim();
-    let text = text.rsplit("#helper=").next().unwrap_or(text);
-    let (port, secret) = text
-        .split_once(':')
-        .ok_or("Paste the address the helper printed (it ends in #helper=…).")?;
-    let port: u16 = port
-        .parse()
-        .map_err(|_| format!("\"{port}\" is not a port number."))?;
-    if secret.len() < 16 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("The pairing secret is incomplete; copy the whole address.".into());
-    }
-    Ok(Pairing {
-        port,
-        secret: secret.to_string(),
-    })
 }
 
 fn send(message: &ClientMsg) -> bool {
@@ -205,35 +182,10 @@ pub fn start(state: AppState) {
         });
     });
 
-    let from_address = take_pairing();
-    let pairing = if from_address.is_empty() {
-        local_storage()
-            .and_then(|storage| storage.get_item(PAIRING_KEY).ok().flatten())
-            .and_then(|saved| parse_pairing(&saved).ok())
-    } else {
-        match parse_pairing(&from_address) {
-            Ok(pairing) => {
-                log::info!(
-                    "paired with the helper on port {} (from the address)",
-                    pairing.port
-                );
-                remember(&pairing);
-                Some(pairing)
-            }
-            Err(error) => {
-                log::warn!("the helper address in the page's URL was not usable: {error}");
-                None
-            }
-        }
-    };
-    match pairing {
-        Some(pairing) => {
-            CONN.with(|conn| conn.borrow_mut().pairing = Some(pairing));
-            connect(state);
-        }
-        None => log::info!(
-            "no helper paired; the terminal needs `ferrocoded serve` running on this computer"
-        ),
+    let port = saved_port();
+    if port != 0 {
+        CONN.with(|conn| conn.borrow_mut().port = Some(port));
+        connect(state);
     }
 
     // Keep the helper on the repository that is open here.
@@ -266,12 +218,6 @@ pub fn start(state: AppState) {
     });
 }
 
-fn remember(pairing: &Pairing) {
-    if let Some(storage) = local_storage() {
-        let _ = storage.set_item(PAIRING_KEY, &format!("{}:{}", pairing.port, pairing.secret));
-    }
-}
-
 fn reset_view(state: AppState) {
     change_view(state, TerminalView::Requested(TermTarget::First));
     state.shells.set(Vec::new());
@@ -285,27 +231,22 @@ fn connect(state: AppState) {
         let mut conn = conn.borrow_mut();
         conn.welcomed = false;
         conn.mount = None;
+        conn.preview = None;
         conn.asked_for = None;
         conn.force_next = false;
         conn.declined = None;
     });
     reset_view(state);
-    let Some(pairing) = CONN.with(|conn| conn.borrow().pairing.clone()) else {
+    let Some(port) = CONN.with(|conn| conn.borrow().port) else {
         state.helper.set(HelperStatus::NotPaired);
         return;
     };
-    state.helper.set(HelperStatus::Offline);
-    log::debug!("connecting to the helper on 127.0.0.1:{}", pairing.port);
-    // The secret travels in the address because a page cannot set headers on
-    // a WebSocket. It only ever goes to this machine.
-    let url = format!(
-        "ws://127.0.0.1:{}/ws?token={}",
-        pairing.port, pairing.secret
-    );
+    state.helper.set(HelperStatus::Launching);
     CALLBACKS.with(|callbacks| {
         if let Some(callbacks) = callbacks.borrow().as_ref() {
             ws_connect(
-                &url,
+                port,
+                PROTOCOL_VERSION,
                 &callbacks.on_open,
                 &callbacks.on_message,
                 &callbacks.on_close,
@@ -314,28 +255,37 @@ fn connect(state: AppState) {
     });
 }
 
-/// Pairs with the helper whose address (or `<port>:<secret>`) was pasted.
-pub fn pair(state: AppState, input: &str) -> Result<(), String> {
-    let pairing = parse_pairing(input)?;
-    log::info!("paired with the helper on port {}", pairing.port);
-    remember(&pairing);
-    CONN.with(|conn| {
-        let mut conn = conn.borrow_mut();
-        conn.pairing = Some(pairing);
-        conn.attempts = 0;
-    });
-    connect(state);
-    Ok(())
+pub fn initial_port() -> u16 {
+    CONN.with(|conn| conn.borrow().port)
+        .unwrap_or_else(|| match saved_port() {
+            0 => 7717,
+            port => port,
+        })
 }
 
-/// Forgets the helper.
+pub fn start_setup(state: AppState, port: u16, launch: bool) {
+    if launch {
+        launch_helper();
+    }
+    CONN.with(|conn| conn.borrow_mut().port = Some(port.max(1)));
+    reconnect(state);
+}
+
+pub fn pair(code: &str) -> Result<(), String> {
+    submit_code(code.trim())
+        .then_some(())
+        .ok_or_else(|| "Enter the eight digits shown by Ferrocode Helper.".to_string())
+}
+
 pub fn unpair(state: AppState) {
-    if let Some(storage) = local_storage() {
-        let _ = storage.remove_item(PAIRING_KEY);
+    if let Some(port) = CONN.with(|conn| conn.borrow().port) {
+        forget_port(port);
     }
     CONN.with(|conn| {
         let mut conn = conn.borrow_mut();
-        conn.pairing = None;
+        conn.port = None;
+        conn.approved.clear();
+        conn.preview = None;
         conn.welcomed = false;
         conn.asked_for = None;
     });
@@ -343,6 +293,22 @@ pub fn unpair(state: AppState) {
     reset_view(state);
     state.helper.set(HelperStatus::NotPaired);
     log::info!("forgot the helper pairing");
+}
+
+pub fn cancel_setup(state: AppState) {
+    ws_close();
+    CONN.with(|conn| {
+        let mut conn = conn.borrow_mut();
+        conn.welcomed = false;
+        conn.asked_for = None;
+        conn.preview = None;
+        conn.approved.clear();
+    });
+    reset_view(state);
+    state.helper.set(HelperStatus::SetupError(
+        "Setup cancelled. A checkout already writing files may finish safely. Retry when ready."
+            .into(),
+    ));
 }
 
 /// Tries to reach the helper now instead of waiting for the next attempt.
@@ -357,20 +323,30 @@ fn on_close(state: AppState, was_open: bool, reason: &str) {
         conn.welcomed = false;
         conn.asked_for = None;
         conn.attempts += 1;
-        (conn.attempts, conn.pairing.is_some())
+        (conn.attempts, conn.port.is_some())
     });
     reset_view(state);
     if !paired {
         state.helper.set(HelperStatus::NotPaired);
         return;
     }
+    if reason != "offline" || attempts > RETRY_SECS.len() {
+        let note=match reason {
+            "version"=>"Incompatible helper. Update the editor and helper to matching versions.",
+            "revoked"=>"This browser no longer has access. Choose Re-pair to request a new code.",
+            "storage"=>"Could not save pairing. Allow browser storage and check the helper’s permissions.",
+            "expired"|"invalid"=>"The code expired or was incorrect. Retry to get a new code.",
+            "limited"=>"Too many approval requests. Wait one minute or remove unused paired browsers.",
+            _=>"Cannot reach the helper. Open it manually, allow local network access and check that the versions match.",
+        };
+        state.helper.set(HelperStatus::SetupError(note.into()));
+        return;
+    }
     state.helper.set(HelperStatus::Offline);
     if was_open {
         log::warn!("the connection to the helper was lost ({reason}); reconnecting");
     } else if attempts == 1 {
-        log::info!(
-            "the helper is not reachable; start it with `ferrocoded serve`. Retrying in the background."
-        );
+        log::info!("the helper is not reachable. Retrying in the background.");
     } else {
         log::debug!("the helper is still not reachable (attempt {attempts})");
     }
@@ -438,6 +414,19 @@ fn open_current(state: AppState) {
         return;
     }
     CONN.with(|conn| conn.borrow_mut().mount = Some(key));
+    let url = git_url(&workspace);
+    if !CONN.with(|c| c.borrow().approved.contains(&url)) {
+        let waiting =
+            CONN.with(|c| c.borrow_mut().preview.replace(url.clone()) == Some(url.clone()));
+        if !waiting {
+            send(&ClientMsg::Preview {
+                owner: workspace.owner.clone(),
+                repo: workspace.repo.clone(),
+                git_url: url,
+            });
+        }
+        return;
+    }
     let changes: Vec<FileChange> = state.working.with_untracked(|working| {
         working
             .iter()
@@ -484,7 +473,11 @@ fn open_current(state: AppState) {
         } else {
             "no token"
         },
-        if force { ", switching whatever branch is mounted" } else { "" }
+        if force {
+            ", switching whatever branch is mounted"
+        } else {
+            ""
+        }
     );
     let sent = send(&ClientMsg::Open {
         owner: workspace.owner.clone(),
@@ -509,6 +502,7 @@ fn open_current(state: AppState) {
 pub fn remount(state: AppState) {
     CONN.with(|conn| {
         let mut conn = conn.borrow_mut();
+        conn.preview = None;
         conn.asked_for = None;
         conn.declined = None;
     });
@@ -563,6 +557,10 @@ pub fn folder_unpushed(state: AppState) -> bool {
 // ---- messages from the helper ------------------------------------------------------
 
 fn on_message(state: AppState, text: &str) {
+    if let Some(request) = text.strip_prefix("approval:") {
+        state.helper.set(HelperStatus::Pairing(request.into()));
+        return;
+    }
     let message: ServerMsg = match serde_json::from_str(text) {
         Ok(message) => message,
         Err(error) => {
@@ -571,6 +569,34 @@ fn on_message(state: AppState, text: &str) {
         }
     };
     match message {
+        ServerMsg::Destination {
+            git_url: url,
+            folder,
+        } => {
+            if !state
+                .workspace
+                .with_untracked(|ws| ws.as_ref().is_some_and(|ws| git_url(ws) == url))
+                || !CONN.with(|c| c.borrow().preview.as_deref() == Some(&url))
+            {
+                return;
+            }
+            let question=format!("Allow local access to {url}?\n\n{folder}\n\nGit may download the full project. Local files and browser edits will sync. Cancel to keep editing in the browser.");
+            if web_sys::window()
+                .and_then(|w| w.confirm_with_message(&question).ok())
+                .unwrap_or(false)
+            {
+                CONN.with(|c| {
+                    let mut c = c.borrow_mut();
+                    c.approved.insert(url);
+                    c.preview = None;
+                });
+                open_current(state);
+            } else {
+                state.helper.set(HelperStatus::ProjectError(
+                    "Local access cancelled. Your browser edits are still here.".into(),
+                ));
+            }
+        }
         ServerMsg::Welcome {
             protocol,
             version,
@@ -585,7 +611,10 @@ fn on_message(state: AppState, text: &str) {
                     ToastKind::Error,
                     "The helper and the editor are different versions. Rebuild the older one.",
                 );
-                unpair(state);
+                ws_close();
+                state.helper.set(HelperStatus::SetupError(
+                    "Update the helper to match this editor.".into(),
+                ));
                 return;
             }
             CONN.with(|conn| {
@@ -656,7 +685,7 @@ fn on_message(state: AppState, text: &str) {
             if what == "opening the repository" {
                 reset_view(state);
                 CONN.with(|conn| conn.borrow_mut().asked_for = None);
-                state.helper.set(HelperStatus::Connected);
+                state.helper.set(HelperStatus::ProjectError(error));
             }
         }
         ServerMsg::FolderBusy {
@@ -782,9 +811,11 @@ fn on_message(state: AppState, text: &str) {
         ServerMsg::SearchResults { id, path, matches } => {
             on_search_results(state, id, path, matches)
         }
-        ServerMsg::SearchDone { id, files, truncated } => {
-            on_search_done(state, id, files, truncated)
-        }
+        ServerMsg::SearchDone {
+            id,
+            files,
+            truncated,
+        } => on_search_done(state, id, files, truncated),
         ServerMsg::Pong => {}
     }
 }
@@ -999,16 +1030,15 @@ pub fn focus_terminal(state: AppState) {
 
 // ---- stored builds ---------------------------------------------------------------------
 
-/// Where the browser can download a stored build from.
-pub fn artifact_url(id: &str) -> Option<String> {
-    CONN.with(|conn| {
-        conn.borrow().pairing.as_ref().map(|pairing| {
-            format!(
-                "http://127.0.0.1:{}/artifacts/{id}?token={}",
-                pairing.port, pairing.secret
-            )
-        })
-    })
+pub fn download_artifact(state: AppState, id: String, name: String) {
+    spawn_local(async move {
+        if download_build(&id, &name).await.is_err() {
+            state.notify(
+                ToastKind::Error,
+                "Download failed. Check the helper connection and retry.",
+            );
+        }
+    });
 }
 
 pub fn publish_artifact(state: AppState, id: &str) {

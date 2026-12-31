@@ -1,0 +1,163 @@
+name: Prepare signed draft
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: read
+concurrency: draft-${{ github.ref }}
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate stable version and exact source
+        env:
+          TAG: ${{ github.ref_name }}
+          SOURCE_SHA: ${{ github.sha }}
+          FERROCODE_EDITOR_ORIGIN: ${{ vars.FERROCODE_EDITOR_ORIGIN }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          node scripts/release.mjs check
+          node --test scripts/release.test.mjs
+  tests:
+    needs: source
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    needs: tests
+    environment: signing
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15, target: aarch64-apple-darwin, asset: Ferrocode-macos-arm64.dmg, bundle: dmg}
+          - {os: macos-15-intel, target: x86_64-apple-darwin, asset: Ferrocode-macos-x64.dmg, bundle: dmg}
+          - {os: windows-2022, target: x86_64-pc-windows-msvc, asset: Ferrocode-windows-x64.exe, bundle: nsis}
+          - {os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, asset: Ferrocode-ubuntu-22.04-x64.deb, bundle: deb}
+          - {os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, asset: Ferrocode-ubuntu-24.04-x64.deb, bundle: deb}
+          - {os: ubuntu-26.04, target: x86_64-unknown-linux-gnu, asset: Ferrocode-ubuntu-26.04-x64.deb, bundle: deb}
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      ASSET: ${{ matrix.asset }}
+      BUNDLE: ${{ matrix.bundle }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustup target add "$TARGET"
+          cargo test --locked -p ferrocode-native
+          cargo test --locked -p ferrocode-helper --bin ferrocoded
+          cargo test --locked -p ferrocode-helper --test approval
+          npm ci --prefix desktop
+      - name: Build with the exact production origin
+        env:
+          FERROCODE_EDITOR_ORIGIN: ${{ vars.FERROCODE_EDITOR_ORIGIN }}
+        shell: bash
+        run: |
+          test -n "$FERROCODE_EDITOR_ORIGIN"
+          node desktop/build-sidecar.js "$TARGET"
+      - name: Sign and notarize Mac application and disk image
+        if: runner.os == 'macOS'
+        working-directory: desktop
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -eu
+          : "${APPLE_SIGNING_IDENTITY:?}" "${APPLE_CERTIFICATE:?}" "${APPLE_ID:?}" "${APPLE_TEAM_ID:?}" "${APPLE_PASSWORD:?}"
+          npx --no-install tauri build --ci --target "$TARGET" --bundles dmg
+          app="target/$TARGET/release/bundle/macos/Ferrocode.app"
+          codesign --verify --deep --strict "$app"
+          spctl -a -t exec -vv "$app"
+          xcrun stapler validate "$app"
+          cp target/"$TARGET"/release/bundle/dmg/*.dmg "../$ASSET"
+          xcrun notarytool submit "../$ASSET" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_PASSWORD" --wait
+          xcrun stapler staple "../$ASSET"
+          xcrun stapler validate "../$ASSET"
+          hdiutil verify "../$ASSET"
+      - name: Sign Windows helper, application and per-user installer
+        if: runner.os == 'Windows'
+        working-directory: desktop
+        env:
+          WINDOWS_PFX: ${{ secrets.WINDOWS_PFX }}
+          WINDOWS_PASSWORD: ${{ secrets.WINDOWS_PASSWORD }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          try {
+            [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($env:WINDOWS_PFX))
+            $password = ConvertTo-SecureString -String $env:WINDOWS_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $file -CertStoreLocation Cert:\CurrentUser\My -Password $password
+            $thumb = $cert.Thumbprint
+            if (!$thumb) { throw 'Signing certificate missing' }
+            $timestamp = 'http://timestamp.digicert.com'
+            $binary = "binaries\ferrocoded-$env:TARGET.exe"
+            $result = Set-AuthenticodeSignature -FilePath $binary -Certificate $cert -HashAlgorithm SHA256 -TimestampServer $timestamp
+            if ($result.Status -ne 'Valid') { throw 'Sidecar signing failed' }
+            @{bundle=@{windows=@{certificateThumbprint=$thumb;digestAlgorithm='sha256';timestampUrl=$timestamp}}} |
+              ConvertTo-Json -Depth 5 | Set-Content -Path signing.json
+            npx --no-install tauri build --ci --target $env:TARGET --bundles nsis --config signing.json
+            if ($LASTEXITCODE) { throw 'NSIS build failed' }
+            $root = "target\$env:TARGET\release"
+            Copy-Item "$root\bundle\nsis\*.exe" "..\$env:ASSET"
+            foreach ($path in @("$root\ferrocode-desktop.exe","..\$env:ASSET",$binary)) {
+              $signature = Get-AuthenticodeSignature $path
+              if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $thumb) { throw 'Invalid Authenticode signature' }
+            }
+          } finally { Remove-Item $file -ErrorAction SilentlyContinue }
+      - name: Build and verify Debian package before signing the checksums
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        run: |
+          npx --no-install tauri build --ci --target "$TARGET" --bundles deb
+          cp target/"$TARGET"/release/bundle/deb/*.deb "../$ASSET"
+          test "$(dpkg-deb --field "../$ASSET" Architecture)" = amd64
+          dpkg-deb --contents "../$ASSET" | grep '/ferrocoded$'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  draft:
+    needs: package
+    environment: signing
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      SOURCE_SHA: ${{ github.sha }}
+      FERROCODE_EDITOR_ORIGIN: ${{ vars.FERROCODE_EDITOR_ORIGIN }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: assets
+      - name: Require all packages and sign the complete release
+        env:
+          RELEASE_PRIVATE_KEY: ${{ secrets.RELEASE_PRIVATE_KEY }}
+          RELEASE_PUBLIC_KEY: ${{ vars.RELEASE_PUBLIC_KEY }}
+        run: node scripts/release.mjs seal assets
+      - name: Create draft only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" assets/* --draft --verify-tag --target "$SOURCE_SHA" --title "Ferrocode $TAG" --generate-notes

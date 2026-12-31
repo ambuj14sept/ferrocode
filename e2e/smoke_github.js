@@ -81,11 +81,10 @@ const indent = (text) => text.split('\n').map((line) => `        ${line}`).join(
   const helperLog = fs.openSync(helperLogFile, 'w');
   const helper = spawn(
     HELPER,
-    ['serve', '--port', String(port), '--cache-dir', path.join(root, 'cache'), '--mount-root', path.join(root, 'mnt'), '--log-level', 'debug', ...ALLOW_PAGE],
-    { env: { ...process.env, SHELL: '/bin/sh' }, stdio: ['ignore', 'ignore', helperLog] },
+    ['serve', '--port', String(port), '--cache-dir', path.join(root, 'cache'), '--data-dir', path.join(root, 'data'), '--mount-root', path.join(root, 'mnt'), '--log-level', 'debug', ...ALLOW_PAGE],
+    { env: { ...process.env, SHELL: '/bin/sh' }, stdio: ['pipe', 'pipe', helperLog] },
   );
-  const secretFile = path.join(root, 'cache', 'pairing-secret');
-  const secret = await until('the helper to start', () => (fs.existsSync(secretFile) ? fs.readFileSync(secretFile, 'utf8').trim() : null));
+  const pairBrowser = require('./pair')(helper, APP, port);
 
   const browser = await puppeteer.launch({
     executablePath: CHROME,
@@ -118,7 +117,8 @@ const indent = (text) => text.split('\n').map((line) => `        ${line}`).join(
   const seconds = (since = started) => `${((Date.now() - since) / 1000).toFixed(1)}s`;
   try {
     // ---- the editor --------------------------------------------------------------
-    await page.goto(`${APP}#helper=${port}:${secret}`, { waitUntil: 'networkidle2' });
+    page.on('dialog', dialog => dialog.accept());
+    await pairBrowser(page);
     await page.waitForSelector('.welcome');
     await page.click('.welcome .btn-primary');
     await page.waitForSelector('.dialog');

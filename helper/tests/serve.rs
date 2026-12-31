@@ -4,6 +4,7 @@
 //! it only runs on macOS, where that needs no special rights.
 #![cfg(target_os = "macos")]
 
+mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -12,7 +13,6 @@ use ferrocode_core::protocol::{
     Artifact, ClientMsg, FileChange, Identity, ServerMsg, TermTarget, TreeFile, PROTOCOL_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
 type Socket =
@@ -63,7 +63,7 @@ struct Helper {
     child: Child,
     root: PathBuf,
     port: u16,
-    secret: String,
+    approvals: common::Approvals,
 }
 
 impl Drop for Helper {
@@ -132,7 +132,7 @@ async fn start_with(extra: &[&str]) -> Helper {
         .unwrap()
         .port();
     let log = std::fs::File::create(root.join("helper.log")).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_ferrocoded"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrocoded"))
         .args([
             "serve",
             "--port",
@@ -142,6 +142,7 @@ async fn start_with(extra: &[&str]) -> Helper {
             "--read-ahead-mb",
             "0",
         ])
+        .arg("--data-dir").arg(root.join("data"))
         .arg("--cache-dir")
         .arg(root.join("cache"))
         .arg("--mount-root")
@@ -150,26 +151,18 @@ async fn start_with(extra: &[&str]) -> Helper {
         // A plain shell, whatever the person running the tests uses.
         .env("SHELL", "/bin/sh")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(log)
         .spawn()
         .expect("the helper starts");
-    let mut helper = Helper {
-        child,
-        root,
-        port,
-        secret: String::new(),
-    };
+    let approvals=common::Approvals::new(child.stdout.take().unwrap());
+    let helper=Helper{child,root,port,approvals};
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let secret =
-            std::fs::read_to_string(helper.root.join("cache/pairing-secret")).unwrap_or_default();
-        if secret.len() == 32
-            && tokio::net::TcpStream::connect(("127.0.0.1", port))
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
                 .is_ok()
         {
-            helper.secret = secret;
             return helper;
         }
         assert!(
@@ -204,11 +197,8 @@ fn tail(text: &str, bytes: usize) -> &str {
 impl Editor {
     /// Connects the way the editor's page does and waits to be greeted.
     async fn connect(helper: &Helper) -> Editor {
-        let url = format!("ws://127.0.0.1:{}/ws?token={}", helper.port, helper.secret);
-        let mut request = url.into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("Origin", "http://localhost:8080".parse().unwrap());
+        let ticket=helper.approvals.ticket(helper.port,"ws").await;
+        let request=common::request(helper.port,&ticket);
         let (socket, _) = tokio_tungstenite::connect_async(request)
             .await
             .expect("the editor's page may connect");
@@ -457,9 +447,8 @@ async fn the_editor_drives_a_folder_a_terminal_git_and_builds() {
     // ---- who may connect ----------------------------------------------------------
     let refused = tokio_tungstenite::connect_async(format!("{url}?token=wrong")).await;
     assert!(refused.is_err(), "a wrong secret must be refused");
-    let mut request = format!("{url}?token={}", helper.secret)
-        .into_client_request()
-        .unwrap();
+    let ticket=helper.approvals.ticket(helper.port,"ws").await;
+    let mut request=common::request(helper.port,&ticket);
     request
         .headers_mut()
         .insert("Origin", "https://evil.example".parse().unwrap());
@@ -643,12 +632,14 @@ async fn the_editor_drives_a_folder_a_terminal_git_and_builds() {
     let base = format!("http://127.0.0.1:{}/artifacts/{}", helper.port, build.id);
     let client = reqwest::Client::new();
     assert_eq!(
-        client.get(&base).send().await.unwrap().status(),
+        client.get(&base).header("origin",common::ORIGIN).send().await.unwrap().status(),
         401,
         "downloads need the secret"
     );
     let download = client
-        .get(format!("{base}?token={}", helper.secret))
+        .get(&base)
+        .header("origin",common::ORIGIN)
+        .bearer_auth(helper.approvals.ticket(helper.port,&format!("download/{}",build.id)).await)
         .send()
         .await
         .unwrap();

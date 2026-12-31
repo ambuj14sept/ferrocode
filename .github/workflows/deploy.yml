@@ -1,0 +1,48 @@
+name: Verified Render deployment
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: production-editor
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.event.release.prerelease == false &&
+      github.event.release.draft == false &&
+      startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      SOURCE_SHA: ${{ github.sha }}
+      FERROCODE_EDITOR_ORIGIN: ${{ vars.FERROCODE_EDITOR_ORIGIN }}
+      RELEASE_PUBLIC_KEY: ${{ vars.RELEASE_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the live tag and successful packaging run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq '.sha')" = "$SOURCE_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq '.visibility')" = public
+          gh run list --workflow release.yml --event push --commit "$SOURCE_SHA" --status success \
+            --json headBranch,headSha | jq -e --arg ref "$TAG" --arg sha "$SOURCE_SHA" \
+            'any(.[]; .headBranch == $ref and .headSha == $sha)'
+          gh release download "$TAG" --dir assets
+          node scripts/release.mjs validate assets
+      - name: Deploy only this SHA and verify live HTML and installer manifest
+        env:
+          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: node scripts/release.mjs deploy assets

@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes shape.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Files larger than this are not copied between the editor and the folder.
 pub const MAX_SYNCED_BYTES: u64 = 2 * 1024 * 1024;
@@ -75,6 +75,12 @@ pub enum TermTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    /// Resolve the local destination before requesting any files or credentials.
+    Preview {
+        owner: String,
+        repo: String,
+        git_url: String,
+    },
     /// Show this repository as a folder (or re-attach to it if it already
     /// is), and bring the folder and the editor in line with each other.
     ///
@@ -173,6 +179,10 @@ pub enum ClientMsg {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    Destination {
+        git_url: String,
+        folder: String,
+    },
     /// First message on every connection.
     Welcome {
         protocol: u32,
@@ -394,10 +404,8 @@ mod tests {
 
     #[test]
     fn busy_messages_name_the_command_that_is_running() {
-        let parsed: ServerMsg = serde_json::from_str(
-            r#"{"type":"term_busy","id":4,"command":"cargo"}"#,
-        )
-        .unwrap();
+        let parsed: ServerMsg =
+            serde_json::from_str(r#"{"type":"term_busy","id":4,"command":"cargo"}"#).unwrap();
         assert_eq!(
             parsed,
             ServerMsg::TermBusy {

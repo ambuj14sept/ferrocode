@@ -1,13 +1,13 @@
 # ferrocode
 
 A VS Code-style code editor that runs in the browser and commits straight to
-GitHub. Nothing is cloned and there is no backend: the app is static files,
-and the browser talks to the GitHub API directly.
+GitHub. The editor is a static site. Browser-only editing talks directly
+to the GitHub API and requires no local checkout.
 
-An optional native helper adds a real terminal. It shows the open repository
-as a folder on your computer, without cloning it, so the tools you already
-have installed (`cargo`, `npm`, `make`, `git`) can build and run the project.
-What you build can be kept, downloaded and published to a GitHub release.
+An optional desktop helper runs terminals on your computer. Standard mode
+prepares a complete Git working directory in per-user application data.
+macOS also has an on-demand mount. You can keep editing without either.
+See [desktop setup and release verification](docs/releases.md).
 
 Written in Rust: the editor compiles to WebAssembly, the helper to a native
 program. The editing surface is Monaco (the editor component of VS Code) and
@@ -21,21 +21,21 @@ cargo install trunk --locked               # once
 trunk serve --open                         # the editor, at http://127.0.0.1:8080
 ```
 
-For the terminal (macOS for now), in a second terminal:
+To test the download and launch buttons on a Mac, use the
+[local Mac preview](docs/releases.md#mac-download-preview) on port 8080.
+For CLI development, start the helper in another terminal.
 
 ```sh
 cargo run -p ferrocode-helper -- serve
 ```
 
-The helper prints an address such as
-`http://localhost:8080/#helper=7717:<secret>`. Open it once in each browser
-on this computer. Each browser remembers the pairing and removes the secret
-from its address bar. Keep this link private. Anyone with access to the
-helper can run commands as you.
+Click **Terminal → Connect** and match the site and request ID shown locally.
+Enter the eight-digit code in that browser within 75 seconds. Approve the
+repository destination separately. After pairing, the browser remembers the
+helper. Only authorize sites you trust to run commands on your computer.
 
-Multiple terminals require protocol 3. When upgrading, finish any running
-commands, restart the helper from the same checkout as the editor, and
-reload each browser.
+This checkout uses protocol 4. Finish active commands before replacing an
+older helper. Update both components together, reload and pair again.
 
 **"Operation not permitted" in the terminal.** macOS counts a mounted
 repository as a network volume and decides who may read one by the
@@ -54,21 +54,12 @@ the helper from a terminal application that is already allowed works too.
 
 ### Hosting the editor
 
-`trunk build --release` writes the editor to `dist/` as static files; any
-host that serves files will do, and it must be https, since the page holds
-your GitHub token. If the site is not at the root of its host, say where it
-is: `trunk build --release --public-url /ferrocode/`.
-
-The helper is not hosted. It stays on the computer whose terminal it gives,
-and is told where the editor is:
-
-```sh
-ferrocoded serve --allow-origin https://you.github.io/ferrocode/
-```
-
-It then prints the address to open once to pair that page with it. A browser
-may ask whether the page may reach this computer (Chrome calls it local
-network access); the terminal needs that.
+For a local development site use Trunk. For a public release use
+[the signed release workflow](docs/releases.md). The production build
+includes the editor, icons and terminal libraries on the same origin.
+The companion accepts exactly the HTTPS origin configured at build time.
+Local development binaries also support additional pages through
+`--allow-origin`. Modern browsers can ask for local network access.
 
 ## Using it
 
@@ -87,13 +78,13 @@ network access); the terminal needs that.
 With the helper running:
 
 6. **Terminal** (status bar, or the terminal icon): your login shell, in a
-   folder that shows the repository (`~/ferrocode/<owner>/<repo>` by default). An
+   folder shown in the terminal toolbar. An
    edit in the editor is in that folder at once; a file a command changes
    shows up in the editor.
 7. `git` works there: `status`, `diff`, `commit`, `push`, `pull`. Commits
    are made as your GitHub account, and your own `~/.gitconfig` is not used.
 8. Build with whatever is installed. `cargo` writes to `$CARGO_TARGET_DIR`,
-   outside the folder. Keep a result with `ferro store <file>`; the
+   inside the standard workspace or outside the on-demand mount. Keep a result with `ferro store <file>`; the
    **Builds** tab then lists it, to download, publish to a GitHub release,
    or delete.
 
@@ -162,7 +153,7 @@ what is wrong with it.
 | Other people's commits | If the branch moved, it is pulled first. A file changed both locally and remotely is a conflict and blocks the commit until you keep your version or discard it. The ref update is never forced. |
 | Auth | A personal access token in `localStorage`, sent to the GitHub API and, when one is paired, to the helper on this computer. (GitHub's OAuth login needs a server-side secret, so it cannot be done from a static page.) |
 
-## How the helper works
+## How the macOS on-demand backend works
 
 `ferrocoded serve` waits for the editor on `127.0.0.1`. When the editor opens
 a repository, the helper shows it as a folder and starts a shell there when
@@ -203,23 +194,22 @@ asked.
 
 - It listens on `127.0.0.1` only and rejects requests for any other host
   name.
-- Connecting and downloading builds need the pairing secret: 128 random
-  bits, kept in a file only you can read, compared in constant time.
-- A web page must also be on the list of allowed addresses (the editor's own;
-  extend with `--allow-origin`). Another site cannot connect even if it
-  learned the secret.
+- The helper checks the local host and exact browser origin. Each pairing
+  gets a separate credential. A non-extractable browser key signs a fresh
+  challenge for each connection and download. Tickets expire after 15 seconds
+  and can be used once. Revoke a browser in the companion to close its sessions.
 - Paths, names, commit ids and the repository address sent by the editor are
   checked before use.
 - The folder's NFS server is on `127.0.0.1` too; its export name and file
   handles carry secrets generated for each run.
 
 What this does not protect against: a program already running as you can read
-the pairing secret, and anything you run in the terminal runs as you. It is
+your private files, and anything you run in the terminal runs as you. It is
 your shell.
 
 ### Where things are kept
 
-Everything is under one cache folder (`~/Library/Caches/ferrocode` on macOS,
+The on-demand backend uses a cache folder (`~/Library/Caches/ferrocode` on macOS,
 or `--cache-dir`):
 
 ```
@@ -228,7 +218,6 @@ work/<owner>/<repo>/<branch>/   files changed in the folder, and sync bookkeepin
 targets/<owner>/<repo>/         CARGO_TARGET_DIR for the terminal
 artifacts/                      builds kept with `ferro store`
 file-lists/, read-records/      what each commit contains; what was read
-pairing-secret                  the secret the editor pairs with
 ```
 
 Deleting the folder loses nothing that is on GitHub, but does lose uncommitted
@@ -395,8 +384,9 @@ and the deployed site itself with `APP_URL=https://your.host/ferrocode/`.
 
 - **GitHub only.** GitHub Enterprise Server works by setting the API address
   in the open dialog. GitLab and Bitbucket are not supported.
-- **The helper mounts on macOS only.** Linux needs root to mount NFS and is
-  not implemented; Windows is not supported.
+- **Platform testing is incomplete.** Standard folders are the default on
+  Windows and Linux. See [the verification log](docs/terminal-portability.md)
+  for the current test results.
 - **Not yet run against github.com with a token.** Private repositories,
   pushing from the terminal and publishing a release are tested against the
   local stand-in only. Public repositories on github.com are covered by
@@ -428,8 +418,6 @@ and the deployed site itself with `APP_URL=https://your.host/ferrocode/`.
   not been tried from a public https address: the optimised build was tested
   served from a sub-path at another local address, which browsers do not
   restrict.
-- **Monaco, the icon font and xterm.js load from the jsDelivr CDN**, so the
-  first load needs network access, and that CDN is trusted with the page (and
-  so with the stored token and the terminal). Self-hosting those assets
-  removes that dependency.
+- Development builds served directly by Trunk still load editor libraries
+  from the CDN. Use the packaged web build for distribution.
 - Anonymous use is limited by GitHub to 60 API requests per hour.

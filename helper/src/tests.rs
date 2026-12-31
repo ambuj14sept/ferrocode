@@ -863,7 +863,8 @@ async fn the_git_pointer_file_is_shown_and_protected() {
 mod mounted {
     use super::*;
     use crate::gitstore::{HeadState, INHERITED, ISOLATION};
-    use crate::workspace::{OpenParams, Workspace};
+    use crate::backend::OpenParams;
+    use crate::workspace::Workspace;
 
     /// Unmounts if a failed assertion skipped the orderly close.
     pub(super) struct Unmount(PathBuf);
@@ -905,6 +906,7 @@ mod mounted {
             head_sha: Some(head),
             items: Some(listing(&fixture.origin)),
             cache_dir: fixture.root.join("cache"),
+            data_dir: fixture.root.join("data"),
             folder: fixture.root.join("mnt"),
             read_ahead: ReadAhead {
                 max_bytes: 0,
@@ -1112,8 +1114,8 @@ mod mounted {
 
         let fixture = fixture();
         let (workspace, _changes, _guard) = open_mounted(&fixture).await;
-        let workspace = Arc::new(workspace);
-        let folder = workspace.folder.clone();
+        let workspace: Arc<dyn crate::backend::RepoBackend> = Arc::new(workspace);
+        let folder = workspace.folder().to_path_buf();
         let (out, mut to_editor) = tokio::sync::broadcast::channel(64);
         let change = |path: &str, content: Option<&str>| FileChange {
             path: path.into(),
@@ -1169,7 +1171,7 @@ mod mounted {
             std::fs::read(folder.join("docs/guide.md")).unwrap(),
             b"# Guide, from the editor\n"
         );
-        let kept = std::fs::read_dir(workspace.state_dir.join("conflicts"))
+        let kept = std::fs::read_dir(workspace.state_dir().join("conflicts"))
             .unwrap()
             .next()
             .unwrap()
@@ -1417,4 +1419,316 @@ fn the_artifact_store_lists_builds_by_repository() {
     assert_eq!(store.list_for("demo/none").len(), 0, "an unknown repository has none");
     assert_eq!(store.list().len(), 3, "the whole store still lists everything");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The standard backend, against plain local remotes: none of these need
+/// a mount, so they run on any machine.
+mod standard {
+    use super::*;
+    use crate::backend::{FileState, RepoBackend};
+    use crate::standard;
+    use crate::backend::OpenParams;
+
+    fn params(fixture: &Fixture) -> OpenParams {
+        let head = git(&fixture.origin, &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        OpenParams {
+            owner: "demo".into(),
+            repo: "site".into(),
+            git_url: format!("file://{}", fixture.origin.display()),
+            api_base: "http://127.0.0.1:1".into(), // never used: git does the talking
+            token: None,
+            branch: Some("main".into()),
+            head_sha: Some(head),
+            items: None,
+            cache_dir: fixture.root.join("cache"),
+            data_dir: fixture.root.join("data"),
+            folder: fixture.root.join("mnt"), // the NFS path; standard ignores it
+            read_ahead: ReadAhead {
+                max_bytes: 0,
+                max_files: 5000,
+                max_file_bytes: 1024 * 1024,
+            },
+            attr_cache_secs: 0,
+            prefetch: false,
+            identity: None,
+        }
+    }
+
+    async fn open(
+        fixture: &Fixture,
+    ) -> (Arc<dyn RepoBackend>, crate::backend::Feeds) {
+        let exe = std::env::current_exe().unwrap();
+        standard::open(params(fixture), &exe, Path::new("/unused.sock"))
+            .await
+            .unwrap()
+    }
+
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn audit_standard_reopen_preserves_unpushed_head() {
+        let fixture = fixture();
+        let args = params(&fixture);
+        let folder =
+            crate::backend::workspace_dir(&args.data_dir, &args.git_url, &args.owner, &args.repo);
+        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        git(
+            &fixture.root,
+            &["clone", "--quiet", &args.git_url, folder.to_str().unwrap()],
+        );
+        git(&folder, &["config","user.name","Fixture"]);
+        git(&folder, &["config","user.email","fixture@example.com"]);
+        let original = git(&folder, &["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(folder.join("my-local-work.txt"), "keep this local commit").unwrap();
+        git(&folder, &["add", "my-local-work.txt"]);
+        git(&folder, &["commit", "--quiet", "-m", "an unpushed commit"]);
+        let before = git(&folder, &["rev-parse", "HEAD"]).trim().to_string();
+        assert_ne!(before, original);
+        let exe = std::env::current_exe().unwrap();
+        match standard::open(args, &exe, Path::new("/unused.sock")).await {
+            Ok((ws, _)) => {
+                eprintln!("opened");
+                ws.close(false).await;
+            }
+            Err(err) => eprintln!("open returned: {err}"),
+        }
+        let after = git(&folder, &["rev-parse", "HEAD"]).trim().to_string();
+        eprintln!(
+            "origin {original} before {before} after {after} local file present = {}",
+            folder.join("my-local-work.txt").exists()
+        );
+        assert!(folder.join("my-local-work.txt").exists());
+        assert_eq!(before, after, "reopening changed the unpushed branch tip");
+    }
+
+    #[tokio::test]
+    async fn protects_alternate_branches_and_staged_files() {
+        let fixture = fixture();
+        let (ws, _) = open(&fixture).await;
+        let folder = ws.folder();
+        let base = ws.head().sha;
+        git(folder, &["checkout", "-b", "topic"]);
+        std::fs::write(folder.join("private"), "local").unwrap();
+        git(folder, &["add", "private"]);
+        git(folder, &["commit", "-m", "local"]);
+        let tip = git(folder, &["rev-parse", "HEAD"]);
+        git(folder, &["checkout", "main"]);
+        assert!(standard::align(folder, "topic", &base, ws.git_url(), true).await.is_err());
+        assert_eq!(git(folder, &["rev-parse", "topic"]),tip);
+        assert_eq!(git(folder, &["branch", "--show-current"]).trim(),"main");
+        std::fs::write(folder.join("staged"), "work").unwrap();
+        git(folder, &["add", "staged"]);
+        assert!(standard::align(folder, "main", tip.trim(), ws.git_url(), true).await.is_err());
+        assert_eq!(git(folder, &["diff", "--cached","--name-only"]).trim(),"staged");
+        assert_eq!(git(folder, &["rev-parse", "HEAD"]).trim(),base);
+        ws.close(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_standard_folder_holds_every_file_and_follows_edits() {
+        let fixture = fixture();
+        let (workspace, _feeds) = open(&fixture).await;
+        let folder = workspace.folder().to_path_buf();
+
+        // Every file is there from the start.
+        assert!(folder.join("src/main.rs").exists());
+        assert!(folder.join("docs/guide.md").exists());
+        assert_eq!(workspace.head().branch.as_deref(), Some("main"));
+
+        // The editor's edit lands on disk.
+        assert!(
+            workspace
+                .edit("docs/guide.md", Some(b"# Changed\n"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read(folder.join("docs/guide.md")).unwrap(),
+            b"# Changed\n"
+        );
+        let mut changed: Vec<String> = workspace
+            .local_changes()
+            .await
+            .into_iter()
+            .map(|change| change.path)
+            .collect();
+        changed.sort();
+        assert_eq!(changed, ["docs/guide.md".to_string()]);
+
+        // A command's change shows too.
+        std::fs::write(folder.join("src/main.rs"), b"fn main() {}\n").unwrap();
+        let mut changed: Vec<String> = workspace
+            .local_changes()
+            .await
+            .into_iter()
+            .map(|change| change.path)
+            .collect();
+        changed.sort();
+        assert_eq!(
+            changed,
+            ["docs/guide.md".to_string(), "src/main.rs".to_string()]
+        );
+
+        // What each file is now.
+        assert!(matches!(
+            workspace.file_state("src/main.rs"),
+            FileState::Changed { .. }
+        ));
+        assert!(matches!(
+            workspace.file_state("Cargo.toml"),
+            FileState::Unchanged
+        ));
+        assert_eq!(
+            workspace.read_local("Cargo.toml").unwrap(),
+            b"[package]\nname = \"demo\"\n"
+        );
+
+        // Deleting, then reverting both ways.
+        std::fs::remove_file(folder.join("Cargo.toml")).unwrap();
+        assert!(matches!(
+            workspace.file_state("Cargo.toml"),
+            FileState::Deleted
+        ));
+        workspace.revert("docs/guide.md").await.unwrap();
+        assert_eq!(
+            std::fs::read(folder.join("docs/guide.md")).unwrap(),
+            b"# Guide\n"
+        );
+        workspace.revert("Cargo.toml").await.unwrap();
+        assert_eq!(
+            std::fs::read(folder.join("Cargo.toml")).unwrap(),
+            b"[package]\nname = \"demo\"\n"
+        );
+
+        assert!(workspace.is_dirty().await);
+        workspace.close(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_standard_folder_follows_commits_and_remote_moves() {
+        let fixture = fixture();
+        let (workspace, _feeds) = open(&fixture).await;
+        let folder = workspace.folder().to_path_buf();
+        let first = workspace.head().sha.clone();
+
+        // A command commits.
+        std::fs::write(folder.join("docs/guide.md"), b"# From a command\n").unwrap();
+        git(&folder, &["add", "-A"]);
+        git(&folder, &["commit", "--quiet", "-m", "from the folder"]);
+        assert!(!workspace.is_dirty().await);
+        let after_commit = workspace.poll_git().await.expect("the commit is noticed");
+        assert_ne!(after_commit.sha, first);
+
+        // A push lands: git moves the remote-tracking ref to what was
+        // pushed. That state change is made directly here, so the test
+        // runs no push at all — git's transport is not what is under test.
+        git(
+            &folder,
+            &["update-ref", "refs/remotes/origin/main", &after_commit.sha],
+        );
+        let after_push = workspace.poll_git().await.expect("the upstream moves");
+        assert_eq!(after_push.upstream.as_deref(), Some(after_commit.sha.as_str()));
+
+        // The editor moves to a newer commit; local work stays.
+        std::fs::write(folder.join("run.sh"), b"#!/bin/sh\necho edited\n").unwrap();
+        std::fs::write(fixture.origin.join("CHANGES.md"), b"- second\n").unwrap();
+        git(&fixture.origin, &["add", "-A"]);
+        git(&fixture.origin, &["commit", "--quiet", "-m", "second"]);
+        let second = git(&fixture.origin, &["rev-parse", "HEAD"]).trim().to_string();
+        // A divergent remote must not erase the previous local commit.
+        assert!(workspace.move_to(&second, None).await.is_err());
+        assert_eq!(git(&folder, &["rev-parse","HEAD"]).trim(),after_commit.sha);
+        git(&fixture.origin, &["fetch", folder.to_str().unwrap(), "main"]);
+        git(&fixture.origin, &["merge", "--no-edit", "FETCH_HEAD"]);
+        let second = git(&fixture.origin, &["rev-parse","HEAD"]).trim().to_string();
+        workspace.move_to(&second, None).await.unwrap();
+        assert_eq!(workspace.head().sha, second);
+        assert!(folder.join("CHANGES.md").exists());
+        assert_eq!(
+            std::fs::read(folder.join("run.sh")).unwrap(),
+            b"#!/bin/sh\necho edited\n"
+        );
+        workspace.close(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reopening_a_standard_folder_keeps_local_work() {
+        let fixture = fixture();
+        {
+            let (workspace, _feeds) = open(&fixture).await;
+            workspace
+                .edit("docs/guide.md", Some(b"# Kept\n"))
+                .await
+                .unwrap();
+            workspace.close(false).await;
+        }
+        let (workspace, _feeds) = open(&fixture).await;
+        assert_eq!(
+            std::fs::read(workspace.folder().join("docs/guide.md")).unwrap(),
+            b"# Kept\n"
+        );
+        let changed: Vec<String> = workspace
+            .local_changes()
+            .await
+            .into_iter()
+            .map(|change| change.path)
+            .collect();
+        assert_eq!(changed, ["docs/guide.md".to_string()]);
+        workspace.close(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_standard_folder_is_never_made_where_something_else_lives() {
+        let fixture = fixture();
+        let mine = params(&fixture);
+        let folder =
+            crate::backend::workspace_dir(&mine.data_dir, &mine.git_url, "demo", "site");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("keep.txt"), b"mine").unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let error = match standard::open(mine, &exe, Path::new("/x")).await {
+            Ok(_) => panic!("opening where something else lives should fail"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("not a ferrocode working directory"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(folder.join("keep.txt")).unwrap(), b"mine");
+
+        // And a folder of ours is not handed to a different remote.
+        std::fs::remove_dir_all(&folder).unwrap();
+        let first = standard::open(params(&fixture), &exe, Path::new("/x"))
+            .await
+            .unwrap();
+        first.0.close(false).await;
+        let mut other = params(&fixture);
+        other.git_url = format!("file://{}", fixture.root.join("elsewhere").display());
+        let error = match standard::open(other, &exe, Path::new("/x")).await {
+            Ok(_) => panic!("a different remote should be refused"),
+            Err(error) => error,
+        };
+        assert!(error.contains("different repository"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_setup_leaves_nothing_behind() {
+        let fixture = fixture();
+        let before = git(&fixture.origin, &["rev-parse", "HEAD"]);
+        let mut nowhere = params(&fixture);
+        nowhere.git_url = "file:///nowhere-at-all".into();
+        let exe = std::env::current_exe().unwrap();
+        let error = match standard::open(nowhere.clone(), &exe, Path::new("/x")).await {
+            Ok(_) => panic!("a remote that is not there should fail"),
+            Err(error) => error,
+        };
+        assert!(!error.is_empty());
+        // The origin is untouched, and the half-made folder is gone.
+        assert_eq!(git(&fixture.origin, &["rev-parse", "HEAD"]), before);
+        let folder =
+            crate::backend::workspace_dir(&nowhere.data_dir, &nowhere.git_url, "demo", "site");
+        assert!(!folder.exists(), "{} is left behind", folder.display());
+    }
 }

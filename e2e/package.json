@@ -8,6 +8,7 @@
     "test:recents": "node recents.js",
     "test:tabs": "node tabs.js",
     "test:terminal": "node terminal.js",
+    "test:standard": "node standard.js",
     "test:refused": "node refused.js",
     "test:themes": "node themes.js",
     "test:search": "node search.js",

@@ -12,15 +12,15 @@ use ferrocode_core::git::blob_sha;
 use ferrocode_core::protocol::{FileChange, ServerMsg, MAX_SYNCED_BYTES};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::fs::Touched;
-use crate::workspace::Workspace;
+use crate::backend::Touched;
+use crate::backend::{FileState, RepoBackend};
 
 /// How long to keep collecting changes before telling the editor, so a
 /// command that writes a file in many small steps produces one update.
 const SETTLE: Duration = Duration::from_millis(200);
 
 pub struct Syncer {
-    workspace: Arc<Workspace>,
+    workspace: Arc<dyn RepoBackend>,
     out: broadcast::Sender<ServerMsg>,
     /// Folders known to be ignored by git; anything below them is skipped
     /// without asking git again.
@@ -54,8 +54,8 @@ pub struct Reconciled {
 
 impl Syncer {
     /// Starts from the record the last session left, if there is one.
-    pub fn new(workspace: Arc<Workspace>, out: broadcast::Sender<ServerMsg>) -> Arc<Self> {
-        let known = std::fs::read(workspace.state_dir.join("synced.json"))
+    pub fn new(workspace: Arc<dyn RepoBackend>, out: broadcast::Sender<ServerMsg>) -> Arc<Self> {
+        let known = std::fs::read(workspace.state_dir().join("synced.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
@@ -69,7 +69,7 @@ impl Syncer {
 
     /// Remembers what the editor has, for the next session.
     pub fn save(&self) {
-        let path = self.workspace.state_dir.join("synced.json");
+        let path = self.workspace.state_dir().join("synced.json");
         let result = serde_json::to_vec(&*self.known.lock().unwrap())
             .map_err(|e| e.to_string())
             .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()));
@@ -86,10 +86,11 @@ impl Syncer {
     /// - both did, differently: the editor's version wins and the folder's
     ///   is saved under `conflicts/` in the state directory.
     pub async fn reconcile(&self, changes: &[FileChange]) -> Reconciled {
-        let fs = &self.workspace.fs;
         let mut result = Reconciled::default();
-        let folder: HashMap<String, bool> = fs
+        let folder: HashMap<String, bool> = self
+            .workspace
             .local_changes()
+            .await
             .into_iter()
             .map(|change| (change.path, change.deleted))
             .collect();
@@ -107,7 +108,11 @@ impl Syncer {
                 // The folder has no change of its own here.
                 None => true,
                 Some(deleted) => {
-                    let local = if *deleted { None } else { fs.read_local(path) };
+                    let local = if *deleted {
+                        None
+                    } else {
+                        self.workspace.read_local(path)
+                    };
                     let folder_id = local.as_deref().map(blob_sha);
                     let last = self.known.lock().unwrap().get(path).cloned();
                     if folder_id == editor_id {
@@ -122,7 +127,7 @@ impl Syncer {
                                 result.conflicts += 1;
                                 let backup = self
                                     .workspace
-                                    .state_dir
+                                    .state_dir()
                                     .join("conflicts")
                                     .join(stamp.to_string())
                                     .join(path);
@@ -151,7 +156,7 @@ impl Syncer {
                 }
             };
             if editor_wins {
-                match fs.apply_edit(path, content) {
+                match self.workspace.edit(path, content).await {
                     Ok(changed) => {
                         self.note_editor(path, content);
                         result.to_folder += usize::from(changed);
@@ -196,7 +201,13 @@ impl Syncer {
 
     /// Collects changes reported by the folder and passes them on in batches.
     pub async fn run(self: Arc<Self>, mut events: mpsc::UnboundedReceiver<Touched>) {
-        while let Some(Touched(first)) = events.recv().await {
+        let mut rescan = tokio::time::interval(std::time::Duration::from_secs(20));
+        rescan.tick().await;
+        loop {
+            let first = tokio::select! {
+                event=events.recv()=> match event {Some(Touched(path))=>path,None=>break},
+                _=rescan.tick(), if self.workspace.builds_stay_in_folder()=>String::new(),
+            };
             let mut batch = BTreeSet::from([first]);
             let deadline = tokio::time::sleep(SETTLE);
             tokio::pin!(deadline);
@@ -208,6 +219,20 @@ impl Syncer {
                         None => break,
                     },
                 }
+            }
+            // Recover missed events, including files reverted since our last view.
+            if batch.remove("") {
+                batch.extend(
+                    self.workspace
+                        .local_changes()
+                        .await
+                        .into_iter()
+                        .map(|change| change.path),
+                );
+                batch.extend(self.known.lock().unwrap().keys().cloned());
+            }
+            if batch.is_empty() {
+                continue;
             }
             log::debug!(
                 "{} path(s) changed in the folder: {}",
@@ -247,11 +272,7 @@ impl Syncer {
         }
         let query: Vec<String> = query.into_iter().collect();
         let asked = std::time::Instant::now();
-        let answer = self
-            .workspace
-            .store
-            .ignored(&self.workspace.folder, &query)
-            .await;
+        let answer = self.workspace.ignored(&query).await;
         log::debug!(
             "asked git which of {} path(s) it ignores ({:.0}ms)",
             query.len(),
@@ -275,7 +296,6 @@ impl Syncer {
             }
         }
 
-        let fs = &self.workspace.fs;
         let mut sent = 0;
         for path in candidates {
             if ignored.contains(&path) || ancestors(&path).any(|dir| ignored.contains(dir)) {
@@ -284,24 +304,27 @@ impl Syncer {
                 );
                 continue;
             }
-            let content: Option<String> = if !fs.exists(&path) {
-                None
-            } else {
-                match fs.local_size(&path) {
-                    // Still the commit's version, a folder or a symlink.
-                    None => continue,
-                    Some(size) if size > MAX_SYNCED_BYTES => {
-                        log::info!("{path} changed in the folder; at {size} bytes it is too large for the editor");
-                        continue;
-                    }
-                    Some(_) => match fs.read_local(&path).map(String::from_utf8) {
+            let content: Option<String> = match self.workspace.file_state(&path) {
+                FileState::Deleted => None,
+                // Still the commit's version, a folder or a symlink.
+                FileState::Unchanged => continue,
+                FileState::Changed { size } if size > MAX_SYNCED_BYTES => {
+                    log::info!(
+                        "{path} changed in the folder; at {size} bytes it is too large for the editor"
+                    );
+                    continue;
+                }
+                FileState::Changed { .. } => {
+                    match self.workspace.read_local(&path).map(String::from_utf8) {
                         Some(Ok(text)) => Some(text),
                         Some(Err(_)) => {
-                            log::info!("{path} changed in the folder; it is not text, so the editor is not told");
+                            log::info!(
+                            "{path} changed in the folder; it is not text, so the editor is not told"
+                        );
                             continue;
                         }
                         None => continue,
-                    },
+                    }
                 }
             };
             let id = content.as_ref().map(|text| blob_sha(text.as_bytes()));

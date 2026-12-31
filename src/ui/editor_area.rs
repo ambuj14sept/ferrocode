@@ -174,8 +174,7 @@ pub fn EditorArea() -> impl IntoView {
                     let detail = js_sys::Error::from(error).message();
                     log::error!("the editor failed to load: {detail}");
                     state.editor_error.set(Some(format!(
-                        "The editor could not be loaded: {detail} It is downloaded from \
-                         cdn.jsdelivr.net, so check the network connection and reload."
+                        "The editor could not be loaded: {detail} Check the network connection and reload."
                     )));
                 }
             }

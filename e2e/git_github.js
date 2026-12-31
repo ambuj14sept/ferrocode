@@ -53,7 +53,7 @@ const releaseJson = (release) => ({
 const ENV = {
   ...process.env,
   GIT_DIR: REPO,
-  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_GLOBAL: os.devNull,
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_AUTHOR_NAME: 'Test User',
   GIT_AUTHOR_EMAIL: '4242+tester@users.noreply.github.com',

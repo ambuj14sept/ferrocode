@@ -1,0 +1,8 @@
+# The built companion and its build-time scaffolding.
+/target
+/gen
+/node_modules
+
+# The helper is copied in per architecture by build-sidecar.js; it is a
+# build artifact of the repository's own helper crate, not source.
+/binaries

@@ -1,0 +1,150 @@
+// Browser API stand-ins exercise the real bridge with Web Crypto, no sockets.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHmac, randomBytes, webcrypto } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+const source = readFileSync('js/helper_bridge.js','utf8');
+const bridge = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+globalThis.location = new URL('https://example.org/some/repo');
+if (!globalThis.crypto) globalThis.crypto = webcrypto;
+if (!globalThis.navigator) globalThis.navigator = {userAgent:'test'};
+const store = new Map();
+globalThis.localStorage = {setItem:(k,v)=>store.set(k,v),getItem:k=>store.get(k),removeItem:k=>store.delete(k)};
+const credentials = new Map();
+globalThis.indexedDB = {open() {
+  const request = { result: { close(){}, transaction() {
+    const tx = {objectStore:()=>({
+      put(value,k) {credentials.set(k,value);return {};},
+      get(k) {return {result:credentials.get(k)};},
+      delete(k) {credentials.delete(k);return {};},
+    })};
+    queueMicrotask(()=>tx.oncomplete());
+    return tx;
+  }}};
+  queueMicrotask(()=>request.onsuccess());
+  return request;
+}};
+
+const secret = randomBytes(32);
+let version = 4;
+let prompted = 0;
+let refuse = false;
+const urls = [];
+const mac = text => createHmac('sha256', secret).update(text).digest();
+globalThis.WebSocket = class {
+  constructor(url,protocol) {
+    urls.push(url);
+    if (url.endsWith('/pair')) {
+      this.nonce = randomBytes(32).toString('hex');
+      this.reply({protocol:version,nonce:this.nonce});
+    } else {
+      assert.match(protocol,/^ferrocode\.[0-9a-f]{64}$/);
+      queueMicrotask(()=>this.onopen?.());
+    }
+  }
+  reply(msg){queueMicrotask(()=>this.onmessage?.({data:JSON.stringify(msg)}));}
+  send(data) {
+    const msg = JSON.parse(data);
+    if (msg.pair) {prompted++; this.reply({request:'abc123'});return;}
+    if (msg.code) {
+      assert.equal(msg.code,'12345678');
+      this.reply({id:'a'.repeat(32),key:Array.from(secret)});
+      return;
+    }
+    const context = [location.origin,this.nonce,msg.client,msg.purpose].join('\n');
+    assert.deepEqual(Buffer.from(msg.proof),mac('browser\n'+context));
+    const ticket = randomBytes(32).toString('hex');
+    this.reply({ticket,proof:refuse ? [1,2] : Array.from(mac('helper\n'+context+'\n'+ticket))});
+  }
+  close() {queueMicrotask(()=>this.onclose?.());}
+};
+
+function connect() {
+  return new Promise(resolve=>bridge.ws_connect(7717,4,()=>resolve('ready'),message=>{
+    assert.equal(message,'approval:abc123');
+    assert(!bridge.submit_code('bad'));
+    assert(bridge.submit_code('12345678'));
+    assert(!bridge.submit_code('12345678'));
+  },(_,reason)=>resolve(reason)));
+}
+test('pair once, reconnect, and reject a helper with invalid proof or wrong protocol',async()=>{
+  assert.equal(await connect(),'ready');
+  assert.equal(bridge.saved_port(),7717);
+  assert.equal(credentials.get(7717).key.extractable,false);
+  assert.equal(await connect(),'ready');
+  assert.equal(prompted,1);
+  assert.deepEqual([...store.values()],['7717']);
+  refuse = true;
+  assert.equal(await connect(),'invalid');
+  version = 3;
+  assert.equal(await connect(),'version');
+  assert(urls.every(url=>/^ws:\/\/127\.0\.0\.1:7717\/(ws|pair)$/.test(url)));
+  assert.equal(urls.filter(url=>url.endsWith('/ws')).length,2);
+  bridge.ws_close();
+});
+
+async function installerMenu(origin, manifest, platform = 'macOS', architecture = 'arm') {
+  globalThis.location = new URL(origin + '/#/demo/orbity@main');
+  Object.defineProperty(globalThis, 'navigator', {configurable:true, value:{userAgentData:{
+    platform, getHighEntropyValues: async () => ({architecture}),
+  }}});
+  globalThis.fetch = async url => {
+    assert.equal(url.href, origin + '/release.json');
+    return {ok:true, json:async()=>manifest};
+  };
+  globalThis.Option = class {constructor(text,value){Object.assign(this,{text,value});}};
+  globalThis.document = {
+    baseURI:location.href,
+    createElement() {
+      return {
+        options:[], setAttribute(k,v){this[k]=v;}, removeAttribute(k){delete this[k];},
+        add(option,index=this.options.length){this.options.splice(index,0,option);},
+        set selectedIndex(i){this.value=this.options[i].value;},
+      };
+    },
+  };
+  const element = {replaceChildren(link,heading,select){Object.assign(this,{link,heading,select});}};
+  await bridge.installers(element,4);
+  return element;
+}
+
+test('installer links use the matching release, platform and editor origin',async()=>{
+  const origin = 'https://editor.example';
+  const assets = ['arm64','x64'].map(arch=>{
+    const name = 'Ferrocode-macos-' + arch + '.dmg';
+    return {os:'macos',arch,name,size:1234,sha256:'d'.repeat(64),
+      url:'https://github.com/acme/ferrocode/releases/download/v0.1.0/' + name};
+  });
+  const manifest = {origin,protocol:4,version:'v0.1.0',assets};
+  const arm = await installerMenu(origin,manifest);
+  assert.equal(arm.link.href,assets[0].url);
+  const intel = await installerMenu(origin,manifest,'macOS','x86');
+  assert.equal(intel.link.href,assets[1].url);
+  const unknown = await installerMenu(origin,manifest,'macOS',null);
+  assert(!unknown.link.href);
+  unknown.select.value = assets[0].url;
+  unknown.select.onchange();
+  assert.equal(unknown.link.href,assets[0].url);
+  unknown.select.value = '';
+  unknown.select.onchange();
+  assert(!unknown.link.href && !unknown.link.title);
+  for (const invalid of [{protocol:3},{origin:'https://other.example'},{version:'v0.2.0'},
+    {assets:assets.map(f=>({...f,url:'https://example.org/other.dmg'}))}]) {
+    assert(!(await installerMenu(origin,{...manifest,...invalid})).link);
+  }
+});
+
+test('a local preview offers exact Mac ZIPs only on the two development origins',async()=>{
+  const name = 'Ferrocode-preview-arm64.zip';
+  const file = {os:'macos',arch:'arm64',name,size:1234,sha256:'d'.repeat(64),url:'/installers/'+name};
+  const manifest = {preview:true,protocol:4,version:'0.1.0',assets:[file]};
+  for(const origin of ['http://localhost:8080','http://127.0.0.1:8080']) {
+    const menu = await installerMenu(origin,manifest);
+    assert.equal(menu.link.href,origin + file.url);
+    assert.match(menu.link.textContent,/local preview/);
+    const invalid = {...manifest,assets:[{...file,url:'//other.example/download'}]};
+    assert(!(await installerMenu(origin,invalid)).link);
+  }
+  assert(!(await installerMenu('https://editor.example',manifest)).link);
+});

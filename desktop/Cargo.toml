@@ -1,0 +1,33 @@
+[package]
+name = "ferrocode-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "The Ferrocode desktop companion: it runs the helper and pairs editors with it"
+
+# Its own workspace, not a member of the repository root's: the root's
+# default build stays the web app and the helper, and this launcher is only
+# built when packaging a desktop companion.
+[workspace]
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-shell = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-deep-link = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+# The launcher is small and starts often; start it fast.
+opt-level = "s"
+lto = true
+strip = true

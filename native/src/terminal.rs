@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::watch;
 
 // ---- what the shell printed ------------------------------------------------------
@@ -183,13 +183,16 @@ impl Follower {
 pub struct Terminal {
     input: std::sync::mpsc::Sender<Vec<u8>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    stop: std::sync::mpsc::SyncSender<()>,
     /// Set once the shell has ended and the system has let go of its process
     /// id, which may belong to some other program from then on.
     gone: Arc<AtomicBool>,
     /// The shell's own process id and name, to tell a command running in
-    /// the terminal (see [`Terminal::running_command`]).
+    /// the terminal (see [`Terminal::running_command`]). Read on Unix
+    /// only: that is where there is a way to look.
+    #[cfg_attr(windows, allow(dead_code))]
     shell_pid: Option<u32>,
+    #[cfg_attr(windows, allow(dead_code))]
     shell_name: String,
 }
 
@@ -199,6 +202,46 @@ fn size(cols: u16, rows: u16) -> PtySize {
         cols: cols.max(1),
         pixel_width: 0,
         pixel_height: 0,
+    }
+}
+
+// Each ConPTY gets its own non-inheritable job. Closing the last job
+// handle cleans up the descendants of this shell, even on helper exit.
+#[cfg(windows)]
+fn shell_job(
+    child: &dyn portable_pty::Child,
+) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    let process = child
+        .as_raw_handle()
+        .ok_or_else(|| std::io::Error::other("missing shell handle"))?;
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: create an unnamed job with default security and give ownership
+    // to OwnedHandle exactly once. The child owns its live process handle
+    // throughout the calls and the limits structure is the indicated size.
+    unsafe {
+        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(raw);
+        if SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        ) == 0
+            || AssignProcessToJobObject(raw, process) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
     }
 }
 
@@ -216,15 +259,14 @@ impl Terminal {
         rows: u16,
         output: Arc<Output>,
     ) -> Result<Terminal, String> {
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|shell| Path::new(shell).exists())
-            .unwrap_or_else(|| "/bin/sh".to_string());
+        let shell = crate::shell::Shell::pick()?;
         let pair = native_pty_system()
             .openpty(size(cols, rows))
             .map_err(|e| format!("could not open a terminal: {e}"))?;
-        let mut command = CommandBuilder::new(&shell);
-        command.arg("-l");
+        let mut command = CommandBuilder::new(&shell.program);
+        for arg in &shell.args {
+            command.arg(arg);
+        }
         command.cwd(cwd);
         for name in unset {
             command.env_remove(name);
@@ -235,12 +277,18 @@ impl Terminal {
         let mut child = pair
             .slave
             .spawn_command(command)
-            .map_err(|e| format!("could not start {shell}: {e}"))?;
+            .map_err(|e| format!("could not start {}: {e}", shell.program.display()))?;
         // Only the shell may hold the terminal's other end, so that reading
         // ends when the shell does.
         drop(pair.slave);
         let pid = child.process_id();
-        let killer = child.clone_killer();
+        #[cfg(windows)]
+        let job = shell_job(child.as_ref()).map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            format!("could not create a private job for the terminal: {error}")
+        })?;
+        let (stop, stopping) = std::sync::mpsc::sync_channel(1);
         let mut reader = pair
             .master
             .try_clone_reader()
@@ -250,7 +298,8 @@ impl Terminal {
             .take_writer()
             .map_err(|e| format!("could not write to the terminal: {e}"))?;
         log::info!(
-            "shell {number}: started {shell} (pid {}) in {} at {cols}×{rows}",
+            "shell {number}: started {} (pid {}) in {} at {cols}×{rows}",
+            shell.program.display(),
             pid.unwrap_or(0),
             cwd.display()
         );
@@ -285,7 +334,30 @@ impl Terminal {
                 let gone = Arc::clone(&gone);
                 move || {
                     let started = std::time::Instant::now();
-                    let code = child.wait().ok().map(|status| status.exit_code() as i32);
+                    // Only this thread can reap or kill the child. The Unix
+                    // Child::kill implementation also handles ignored SIGHUP.
+                    let status = loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => break Ok(status),
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                continue
+                            }
+                            Err(error) => break Err(error),
+                            Ok(None) => {}
+                        }
+                        match stopping.recv_timeout(Duration::from_millis(100)) {
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                if let Err(error) = child.kill() {
+                                    log::warn!("shell {number}: could not stop the shell: {error}");
+                                }
+                                break child.wait();
+                            }
+                        }
+                    };
+                    #[cfg(windows)]
+                    drop(job);
+                    let code = status.ok().map(|status| status.exit_code() as i32);
                     gone.store(true, Ordering::SeqCst);
                     // The last thing the shell printed may still be on its
                     // way. A program it left running in the background can
@@ -324,10 +396,10 @@ impl Terminal {
         Ok(Terminal {
             input,
             master: Mutex::new(pair.master),
-            killer: Mutex::new(killer),
+            stop,
             gone,
             shell_pid: pid,
-            shell_name: basename(&shell),
+            shell_name: shell.name(),
         })
     }
 
@@ -344,17 +416,20 @@ impl Terminal {
 
     /// Hangs up on the shell, which ends it and the programs it is running.
     pub fn kill(&self) {
-        // Never once the shell is gone: the signal would go to whichever
-        // program has been given its process id since.
-        if !self.gone.load(Ordering::SeqCst) {
-            let _ = self.killer.lock().unwrap().kill();
+        if !self.has_exited() {
+            let _ = self.stop.try_send(());
         }
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.gone.load(Ordering::SeqCst)
     }
 
     /// The command running in this terminal, if one is: a child of the
     /// shell, or a program the shell has become (`exec`), named by its
     /// program. A command left running in the background counts too: it
     /// also ends when the shell does.
+    #[cfg(unix)]
     pub fn running_command(&self) -> Option<String> {
         let pid = self.shell_pid?;
         if self.gone.load(Ordering::SeqCst) {
@@ -363,14 +438,31 @@ impl Terminal {
         let Some(processes) = process_list() else {
             // When ps is unavailable, the PTY can still report that another
             // process group owns the foreground. Ask before hanging it up.
-            #[cfg(unix)]
-            if self
+            if let Some(group) = self
                 .master
                 .lock()
                 .unwrap()
                 .process_group_leader()
-                .is_some_and(|group| group > 0 && group as u32 != pid)
+                .filter(|group| *group > 0 && *group as u32 != pid)
             {
+                #[cfg(target_os = "macos")]
+                {
+                    // Ask macOS about this PTY's foreground process only.
+                    let mut buf = [0u8; 256];
+                    // SAFETY: proc_name writes at most the supplied buffer size.
+                    let n = unsafe {
+                        libc::proc_name(group, buf.as_mut_ptr().cast(), buf.len() as u32)
+                    };
+                    if n > 0 {
+                        return Some(
+                            String::from_utf8_lossy(&buf[..n as usize])
+                                .trim_end_matches('\0')
+                                .into(),
+                        );
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = group;
                 return Some("foreground command".into());
             }
             return None;
@@ -391,16 +483,29 @@ impl Terminal {
             .find(|(_, parent, _)| *parent == pid)
             .map(|(_, _, name)| basename(name))
     }
+
+    /// On Windows, whether a command is running in the terminal is not
+    /// known: there is no `ps` to walk, and the pseudo-terminal reports no
+    /// foreground process group. This says nothing, which callers must
+    /// not take for "no command is running" — the close flow asks first
+    /// until there is a way to tell (with the standard-mode helper,
+    /// milestone 2).
+    #[cfg(windows)]
+    pub fn running_command(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The last part of a program's path: its name.
+#[cfg_attr(windows, allow(dead_code))]
 fn basename(path: &str) -> String {
-    path.rsplit('/').next().unwrap_or(path).to_string()
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
 }
 
 /// Every process on the machine as `(id, parent id, program)`. Shells and
 /// programs come and go between calls; what is gone is simply not in the
 /// list any more.
+#[cfg(unix)]
 fn process_list() -> Option<Vec<(u32, u32, String)>> {
     let output = std::process::Command::new("ps")
         .args(["-axo", "pid=,ppid=,comm="])
@@ -505,6 +610,7 @@ mod tests {
         assert_eq!(early.next().await, late.next().await);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn killing_a_busy_terminal_really_ends_its_shell() {
         let output = Output::new(4096);
@@ -539,6 +645,7 @@ mod tests {
         assert!(shell.gone.load(Ordering::SeqCst));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_command_running_in_the_terminal_is_named() {
         let dir = std::env::temp_dir().join(format!("ferrocode-term-test-{}", std::process::id()));
@@ -547,10 +654,14 @@ mod tests {
         let output = Output::new(4096);
         let terminal = Terminal::spawn(99, &dir, &[], &[], 80, 24, Arc::clone(&output)).unwrap();
 
-        // Wait for the shell to show itself: its prompt (whatever it looks
-        // like) is the first thing it prints, and it comes with readiness.
+        // Login profiles may print messages and launch other processes
+        // before the prompt. Wait for our own command to finish first.
         let mut follower = output.follow();
-        let step = follower.next().await;
+        terminal.input(b"echo ready > ready.txt\n");
+        wait_for_file(&dir.join("ready.txt"), "ready").await;
+        let step = tokio::time::timeout(Duration::from_secs(5), follower.next())
+            .await
+            .expect("the shell shows itself");
         let screen = String::from_utf8_lossy(&step.bytes).into_owned();
         assert!(step.ended.is_none(), "the shell ended at once: {screen:?}");
 
@@ -570,8 +681,10 @@ mod tests {
         let mut named = None;
         for _ in 0..50 {
             std::thread::sleep(Duration::from_millis(100));
-            if let Some(command) = terminal.running_command() {
-                named = Some(command);
+            // A process between fork and exec can still be named after
+            // the shell. Require the actual command within the same bound.
+            named = terminal.running_command();
+            if named.as_deref() == Some("sleep") {
                 break;
             }
         }
@@ -590,5 +703,199 @@ mod tests {
         }
         assert_eq!(terminal.running_command(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Milestone 1's first deliverable: a real shell works with nothing
+    /// but a pseudo-terminal — no git, no helper server, no mounted
+    /// folder — and it does on every platform. A unique marker is written,
+    /// the working directory is read back, the terminal is resized, a
+    /// child is interrupted with Ctrl+C, the shell is restarted and then
+    /// killed. Every wait is bounded, and nothing is concluded from the
+    /// echo of a typed command.
+    #[tokio::test]
+    async fn a_shell_works_without_git_helper_or_mounts() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("ferrocode-shell-{}-{unique}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spawn = |output: Arc<Output>| Terminal::spawn(unique, &dir, &[], &[], 80, 24, output);
+
+        // ---- a shell runs, and where -----------------------------------
+        let output = Output::new(64 * 1024);
+        let shell = spawn(Arc::clone(&output)).expect("a shell starts");
+        let mut follower = output.follow();
+        let first = tokio::time::timeout(Duration::from_secs(10), follower.next())
+            .await
+            .expect("the shell shows itself")
+            .ended;
+        assert!(first.is_none(), "the shell ended at once");
+
+        // A unique marker written to a file: the shell runs commands.
+        type_line(&shell, &format!("echo marker-{unique} > one.txt"));
+        wait_for_file(&dir.join("one.txt"), &format!("marker-{unique}")).await;
+
+        // The working directory really is the temporary one. The command
+        // that prints it (`pwd`, or `cd` on Windows) does not contain the
+        // directory's unique name, so what comes back is not the echo.
+        type_line(&shell, cwd_command());
+        wait_for_text(
+            &mut follower,
+            &format!("ferrocode-shell-{}-{unique}", std::process::id()),
+        )
+        .await;
+
+        // ---- resizing keeps it working ---------------------------------
+        shell.resize(120, 40);
+        // On Unix `stty size` reports the new size, and its own echo
+        // cannot contain "40 120".
+        if cfg!(unix) {
+            type_line(&shell, "stty size");
+            wait_for_text(&mut follower, "40 120").await;
+        }
+        type_line(&shell, &format!("echo resized-{unique} > two.txt"));
+        wait_for_file(&dir.join("two.txt"), &format!("resized-{unique}")).await;
+
+        // ---- Ctrl+C interrupts a child; the shell survives --------------
+        type_line(&shell, long_child());
+        #[cfg(unix)]
+        wait_until_busy(&shell).await;
+        #[cfg(windows)]
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        shell.input(b"\x03");
+        type_line(&shell, &format!("echo interrupted-{unique} > three.txt"));
+        wait_for_file(&dir.join("three.txt"), &format!("interrupted-{unique}")).await;
+
+        // ---- Unicode passes through untouched ---------------------------
+        // The marker keeps an ASCII tail, which every shell writes whatever
+        // its codepage.
+        type_line(
+            &shell,
+            &format!("echo \u{fc}n\u{ef}code-{unique} > four.txt"),
+        );
+        wait_for_file(&dir.join("four.txt"), &format!("code-{unique}")).await;
+
+        // ---- `exit 7` ends the shell with that code ---------------------
+        type_line(&shell, "exit 7");
+        let code = loop {
+            let step = tokio::time::timeout(Duration::from_secs(10), follower.next())
+                .await
+                .expect("the shell says something on its way out");
+            if let Some(code) = step.ended {
+                break code;
+            }
+        };
+        assert_eq!(code, Some(7), "the shell left with exit code 7");
+
+        // ---- restart: a fresh shell in the same place works -------------
+        let output = Output::new(64 * 1024);
+        let shell = spawn(Arc::clone(&output)).expect("a second shell starts");
+        type_line(&shell, &format!("echo restarted-{unique} > five.txt"));
+        wait_for_file(&dir.join("five.txt"), &format!("restarted-{unique}")).await;
+
+        // ---- kill: the process really ends, child and all ---------------
+        type_line(&shell, long_child());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        shell.kill();
+        tokio::time::timeout(Duration::from_secs(10), output.wait_for_end())
+            .await
+            .expect("killing ends the shell");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Types a line, as a person would.
+    fn type_line(terminal: &Terminal, line: &str) {
+        let end = if cfg!(windows) { "\r" } else { "\n" };
+        terminal.input(format!("{line}{end}").as_bytes());
+    }
+
+    /// Waits, with a bound, until `path` holds `expected`.
+    async fn wait_for_file(path: &Path, expected: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(bytes) = std::fs::read(path) {
+                let text = if bytes.starts_with(&[0xff, 0xfe]) {
+                    let units: Vec<_> = bytes[2..]
+                        .chunks_exact(2)
+                        .map(|u| u16::from_le_bytes([u[0], u[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&units)
+                } else {
+                    String::from_utf8_lossy(&bytes).into_owned()
+                };
+                if text.contains(expected) {
+                    return;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} never held {expected:?}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Waits, with a bound, until the terminal shows `expected` somewhere
+    /// in what it prints.
+    async fn wait_for_text(follower: &mut Follower, expected: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut seen = String::new();
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the terminal never showed {expected:?}"
+            );
+            let step = tokio::time::timeout(Duration::from_secs(10), follower.next())
+                .await
+                .expect("the terminal says something");
+            seen.push_str(&text(&step));
+            if seen.contains(expected) {
+                return;
+            }
+        }
+    }
+
+    /// Waits, with a bound, until the terminal reports a command running.
+    #[cfg(unix)]
+    async fn wait_until_busy(terminal: &Terminal) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if terminal.running_command().is_some() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never started"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn cwd_command() -> &'static str {
+        #[cfg(unix)]
+        return "pwd";
+        #[cfg(windows)]
+        if crate::shell::Shell::pick()
+            .unwrap()
+            .name()
+            .eq_ignore_ascii_case("cmd.exe")
+        {
+            "cd"
+        } else {
+            "(Get-Location).Path"
+        }
+    }
+
+    /// A command that runs long enough to be interrupted, in this
+    /// platform's shell.
+    fn long_child() -> &'static str {
+        if cfg!(unix) {
+            "sleep 30"
+        } else {
+            "ping -n 30 127.0.0.1"
+        }
     }
 }

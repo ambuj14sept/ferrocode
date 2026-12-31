@@ -12,7 +12,7 @@ use std::path::Path;
 
 use tokio::sync::oneshot;
 
-use crate::fs::GIT_POINTER;
+use crate::backend::GIT_POINTER;
 
 /// "Operation not permitted" (`EPERM`). The folder server never answers a
 /// read with it, so a read that fails this way was refused by the machine.
@@ -42,7 +42,13 @@ fn read_some(folder: &Path) -> std::io::Result<()> {
     if let Some(entry) = std::fs::read_dir(folder)?.next() {
         entry?;
     }
-    match std::fs::read(folder.join(GIT_POINTER)) {
+    let pointer = folder.join(GIT_POINTER);
+    // A plain working directory keeps its git as a directory; the
+    // on-demand folder keeps it as a file pointing elsewhere.
+    if pointer.is_dir() {
+        return std::fs::read_dir(pointer).map(|_| ());
+    }
+    match std::fs::read(pointer) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
@@ -83,26 +89,30 @@ fn app_of(executable: &str) -> Option<&str> {
 /// program and to everything it starts. `None` when there is none (started
 /// at login, over ssh) or on a system without applications of this kind.
 pub fn started_from() -> Option<String> {
-    if !cfg!(target_os = "macos") {
-        return None;
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
-    let mut pid = std::os::unix::process::parent_id();
-    for _ in 0..16 {
-        if pid <= 1 {
-            return None;
+    #[cfg(target_os = "macos")]
+    {
+        let mut pid = std::os::unix::process::parent_id();
+        for _ in 0..16 {
+            if pid <= 1 {
+                return None;
+            }
+            let output = std::process::Command::new("/bin/ps")
+                .args(["-o", "ppid=,comm=", "-p", &pid.to_string()])
+                .output()
+                .ok()?;
+            let line = String::from_utf8_lossy(&output.stdout);
+            let (parent, executable) = line.trim().split_once(char::is_whitespace)?;
+            if let Some(app) = app_of(executable.trim()) {
+                return Some(app.to_string());
+            }
+            pid = parent.parse().ok()?;
         }
-        let output = std::process::Command::new("/bin/ps")
-            .args(["-o", "ppid=,comm=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        let line = String::from_utf8_lossy(&output.stdout);
-        let (parent, executable) = line.trim().split_once(char::is_whitespace)?;
-        if let Some(app) = app_of(executable.trim()) {
-            return Some(app.to_string());
-        }
-        pid = parent.parse().ok()?;
+        None
     }
-    None
 }
 
 /// What to tell people when reading was refused.

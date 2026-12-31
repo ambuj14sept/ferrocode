@@ -25,22 +25,13 @@ use tokio::sync::mpsc;
 
 use crate::fetcher::Fetcher;
 use crate::github::TreeItem;
+pub use crate::backend::{GIT_POINTER, LocalChange, ReadAhead};
+pub use crate::gitstore::IndexEntry;
 
 const ROOT: fileid3 = 1;
 
-/// The name of the pointer file that tells git where the repository data is.
-pub const GIT_POINTER: &str = ".git";
-
-/// Limits on what is downloaded alongside a file that was asked for.
-#[derive(Debug, Clone, Copy)]
-pub struct ReadAhead {
-    /// Largest total size of one download. Zero downloads exactly the file
-    /// that was opened and nothing else.
-    pub max_bytes: u64,
-    pub max_files: u32,
-    /// Files larger than this are only downloaded when opened themselves.
-    pub max_file_bytes: u64,
-}
+/// Limits on what is downloaded alongside a file that was asked for:
+/// [`crate::backend::ReadAhead`], shared with the standard backend.
 
 /// Where a file's bytes are.
 #[derive(Clone)]
@@ -106,30 +97,12 @@ struct Trace {
     order: Vec<String>,
 }
 
-/// A path whose contents or existence changed through the folder. Whoever
-/// listens looks at the folder to see what the path is now.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Touched(pub String);
+/// A path whose contents or existence changed through the folder.
+pub use crate::backend::Touched;
 
-/// A file that differs from the commit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalChange {
-    pub path: String,
-    pub deleted: bool,
-}
-
-/// One line of git's index: a file of the commit, and what the folder
-/// reports for it if it is untouched (so git need not read it to know).
-#[derive(Debug, Clone)]
-pub struct IndexEntry {
-    pub path: String,
-    pub sha: String,
-    /// Git's mode: 0o100644, 0o100755, 0o120000 or 0o160000.
-    pub mode: u32,
-    /// `(size, modified seconds, file id)` when the folder still shows the
-    /// commit's version; `None` when it was changed, so git must look.
-    pub untouched: Option<(u64, u32, u64)>,
-}
+/// A file that differs from the commit: [`crate::backend::LocalChange`].
+/// One line of git's index: [`crate::gitstore::IndexEntry`], kept beside
+/// the store that writes and reads it.
 
 pub struct FsConfig<'a> {
     pub items: &'a [TreeItem],

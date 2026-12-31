@@ -116,6 +116,7 @@ impl ArtifactStore {
     }
 
     /// Newest first.
+    #[cfg(all(test, unix))]
     pub fn list(&self) -> Vec<Artifact> {
         let mut items = self.items.lock().unwrap().clone();
         items.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
@@ -153,7 +154,7 @@ impl ArtifactStore {
         if !staged.starts_with(&staging) {
             return Err("the file is not in the staging directory".to_string());
         }
-        let id = crate::mount::random_hex::<5>()?;
+        let id = ferrocode_native::random::hex::<5>()?;
         let home = self.dir.join(&id);
         std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
         let path = home.join(name);

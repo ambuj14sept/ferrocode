@@ -1,78 +1,248 @@
 // Thin bridge between the Rust/WASM app and two browser facilities it uses
 // to work with the native helper: a WebSocket, and xterm.js for the terminal.
 //
-// All logic lives in Rust (src/helper.rs). This file only wraps JavaScript
-// APIs: it does not interpret any message.
+// Web Crypto and the browser credential store are kept on this side of WASM.
 
 const XTERM_VERSION = '5.5.0';
 const XTERM = `https://cdn.jsdelivr.net/npm/@xterm/xterm@${XTERM_VERSION}/+esm`;
 const XTERM_FIT = 'https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/+esm';
 
-// ---- pairing -----------------------------------------------------------------
-
-/**
- * If the page was opened with `#helper=<port>:<secret>` (the address the
- * helper prints), returns "<port>:<secret>" and removes it from the address
- * bar, so the secret does not linger in the visible URL or in bookmarks.
- */
-export function take_pairing() {
-  const match = /^#helper=(\d+:[0-9a-f]+)$/i.exec(window.location.hash);
-  if (!match) return '';
-  window.history.replaceState(null, '', window.location.pathname + window.location.search);
-  return match[1];
-}
-
-// ---- the connection ------------------------------------------------------------
-
+// ---- browser approval and local connection ----------------------------------
+// Store the non-extractable Web Crypto key in IndexedDB. Only the selected
+// helper port is in localStorage. Closing a view invalidates its callbacks.
 let socket = null;
+let generation = 0;
+let pending = null;
+let enterCode = null;
+let session = null;
+const PORT_KEY = 'ferrocode.helper.port';
+const utf8 = (text) => new TextEncoder().encode(text);
+const browserLabel = () => /Edg\//.test(navigator.userAgent) ? 'Edge'
+  : /Firefox\//.test(navigator.userAgent) ? 'Firefox'
+  : /Chrome\//.test(navigator.userAgent) ? 'Chrome'
+  : /Safari\//.test(navigator.userAgent) ? 'Safari' : 'Browser';
 
-/**
- * Opens the connection, replacing any earlier one. `onClose(wasOpen, reason)`
- * is called exactly once per call to this function.
- */
-export function ws_connect(url, onOpen, onMessage, onClose) {
-  ws_close();
-  let ws;
+export function saved_port() {
   try {
-    ws = new WebSocket(url);
-  } catch (error) {
-    setTimeout(() => onClose(false, String(error && error.message ? error.message : error)), 0);
-    return;
-  }
-  socket = ws;
-  let wasOpen = false;
-  ws.onopen = () => {
-    wasOpen = true;
-    onOpen();
-  };
-  ws.onmessage = (event) => {
-    if (typeof event.data === 'string') onMessage(event.data);
-  };
-  ws.onclose = (event) => {
-    if (socket === ws) socket = null;
-    onClose(wasOpen, event.reason || `code ${event.code}`);
-  };
+    localStorage.removeItem('ferrocode.helper');
+    if (/^#helper=/.test(location.hash)) history.replaceState(null, '', location.pathname + location.search);
+    return Number(localStorage.getItem(PORT_KEY)) || 0;
+  } catch { return 0; }
 }
 
-/** Sends one message. Returns false if there is no open connection. */
+function credentials(port, change) {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open('ferrocode-pairing-v4', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('browsers');
+    request.onerror = () => reject(new Error('storage'));
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction('browsers', change === undefined ? 'readonly' : 'readwrite');
+      const store = tx.objectStore('browsers');
+      const op = change === undefined ? store.get(port) : change ? store.put(change, port) : store.delete(port);
+      tx.oncomplete = () => { db.close(); resolve(op.result); };
+      tx.onabort = () => { db.close(); reject(new Error('storage')); };
+    };
+  });
+}
+
+export function forget_port(port) {
+  try { localStorage.removeItem(PORT_KEY); } catch {}
+  credentials(port, null).catch(() => {});
+}
+
+export function launch_helper() {
+  // Only on a direct click. The browser decides whether to allow the launch.
+  const link = document.createElement('a');
+  link.href = 'ferrocode://open';
+  link.click();
+}
+
+export function submit_code(code) {
+  if (!enterCode || !/^\d{8}$/.test(code)) return false;
+  enterCode(code);
+  enterCode = null;
+  return true;
+}
+
+async function ticket(port, protocol, purpose, active, prompt) {
+  const ws = new WebSocket('ws://127.0.0.1:' + port + '/pair');
+  if (prompt) pending = ws;
+  const read = (ms = 9000) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { reject(new Error('expired')); ws.close(); }, ms);
+    ws.onclose = () => { clearTimeout(timer); reject(new Error('offline')); };
+    ws.onmessage = ({ data }) => {
+      clearTimeout(timer);
+      try {
+        const response = JSON.parse(data);
+        if (response.error) reject(new Error(response.error));
+        else resolve(response);
+      } catch { reject(new Error('version')); }
+    };
+  });
+  const send = (data) => {
+    if (!active()) throw new Error('cancelled');
+    ws.send(JSON.stringify(data));
+  };
+  try {
+    const { nonce, protocol: version } = await read();
+    if (version !== protocol || !/^[0-9a-f]{64}$/.test(nonce)) throw new Error('version');
+    let saved = await credentials(port);
+    if (!active()) throw new Error('cancelled');
+    if (!saved) {
+      if (!prompt) throw new Error('revoked');
+      send({ protocol, pair: true, label: browserLabel() });
+      const { request } = await read();
+      if (!active()) throw new Error('cancelled');
+      enterCode = code => send({ code });
+      prompt('approval:' + request);
+      const issued = await read(77000);
+      const key = await crypto.subtle.importKey('raw', new Uint8Array(issued.key),
+        { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+      if (!active()) throw new Error('cancelled');
+      saved = { id: issued.id, key };
+      await credentials(port, saved);
+    }
+    const client = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+    const context = [location.origin, nonce, client, purpose].join('\n');
+    const proof = await crypto.subtle.sign('HMAC', saved.key, utf8('browser\n' + context));
+    send({ protocol, id: saved.id, client, purpose, proof: Array.from(new Uint8Array(proof)) });
+    const result = await read();
+    const ok = await crypto.subtle.verify('HMAC', saved.key, new Uint8Array(result.proof),
+      utf8('helper\n' + context + '\n' + result.ticket));
+    if (!ok || !active()) throw new Error('invalid');
+    return result.ticket;
+  } finally {
+    if (pending === ws) { enterCode = null; pending = null; }
+    ws.close();
+  }
+}
+
+export async function ws_connect(port, protocol, onOpen, onMessage, onClose) {
+  ws_close();
+  const epoch = generation;
+  const active = () => epoch === generation;
+  try {
+    const auth = await ticket(port, protocol, 'ws', active, onMessage);
+    if (!active()) return;
+    const ws = new WebSocket('ws://127.0.0.1:' + port + '/ws', 'ferrocode.' + auth);
+    socket = ws;
+    let opened = false;
+    ws.onopen = () => {
+      if (!active()) return;
+      opened = true;
+      session = { port, protocol, active };
+      try { localStorage.setItem(PORT_KEY, String(port)); } catch {}
+      onOpen();
+    };
+    ws.onmessage = event => { if (active() && typeof event.data === 'string') onMessage(event.data); };
+    ws.onclose = () => { if (active()) { socket = null; session = null; onClose(opened, 'offline'); } };
+  } catch (error) {
+    if (active()) onClose(false, error.message || 'offline');
+  }
+}
+
 export function ws_send(text) {
-  if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+  if (socket?.readyState !== WebSocket.OPEN) return false;
   socket.send(text);
   return true;
 }
 
-/** Closes the connection without reporting it through `onClose`. */
 export function ws_close() {
-  if (!socket) return;
-  const ws = socket;
-  socket = null;
-  ws.onopen = ws.onmessage = ws.onclose = null;
+  generation++;
+  enterCode = session = null;
+  pending?.close();
+  socket?.close();
+  pending = socket = null;
+}
+
+export async function download_build(id, name) {
+  if (!session) throw new Error('disconnected');
+  const { port, protocol, active } = session;
+  const token = await ticket(port, protocol, 'download/' + id, active);
+  const response = await fetch('http://127.0.0.1:' + port + '/artifacts/' + encodeURIComponent(id), {
+    headers: { Authorization: 'Bearer ' + token }, redirect: 'error', credentials: 'omit', cache: 'no-store',
+  });
+  if (!response.ok || !active()) throw new Error('download');
+  const link = document.createElement('a');
+  const blob = await response.blob();
+  if (!active()) throw new Error('disconnected');
+  link.href = URL.createObjectURL(blob);
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
+export async function installers(element, protocol) {
   try {
-    ws.close();
-  } catch (_) {
-    /* already closed */
+    const response = await fetch(new URL('release.json', document.baseURI), { cache: 'no-store', redirect: 'error' });
+    if (!response.ok) throw new Error();
+    const manifest = await response.json();
+    if (manifest.protocol !== protocol) throw new Error();
+    const preview = manifest.preview === true;
+    if (preview) {
+      if (!['http://localhost:8080', 'http://127.0.0.1:8080'].includes(location.origin)) throw new Error();
+    } else if (manifest.origin !== location.origin || !/^v\d+\.\d+\.\d+$/.test(manifest.version)) {
+      throw new Error();
+    }
+    const platform = navigator.userAgentData?.platform || navigator.platform || '';
+    const os = /^win/i.test(platform) ? 'windows' : /mac/i.test(platform) ? 'macos' : /linux/i.test(platform) ? 'ubuntu' : null;
+    const cpu = await navigator.userAgentData?.getHighEntropyValues(['architecture']).catch(() => null);
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', 'Other platforms');
+    const link = document.createElement('a');
+    link.className = 'btn btn-primary';
+    const labels = {macos: 'macOS', ubuntu: 'Ubuntu', windows: 'Windows'};
+    const assets = manifest.assets.filter(file => {
+      if (!Object.hasOwn(labels, file.os) || !['arm64','x64'].includes(file.arch) ||
+          !Number.isSafeInteger(file.size) || file.size <= 0 || !/^[a-f0-9]{64}$/.test(file.sha256)) return false;
+      if (preview) {
+        return file.os === 'macos' && file.name === 'Ferrocode-preview-' + file.arch + '.zip' &&
+          file.url === '/installers/' + file.name;
+      }
+      const suffix = '/releases/download/' + manifest.version + '/' + file.name;
+      return /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/releases\/download\//.test(file.url) &&
+        /^[\w.-]+\.(dmg|exe|deb)$/.test(file.name) && file.url.endsWith(suffix) &&
+        new URL(file.url).pathname.split('/').length === 7;
+    });
+    if (!assets.length) throw new Error();
+    for (const file of assets) {
+      const arch = file.os === 'macos' ? (file.arch === 'arm64' ? 'Apple Silicon' : 'Intel') : 'x64';
+      const label = [labels[file.os], file.distro, arch, '·', (file.size / 1048576).toFixed(1), 'MB'].filter(Boolean).join(' ');
+      select.add(new Option(label, file.url));
+    }
+    const architecture = cpu?.architecture === 'arm' ? 'arm64' : cpu?.architecture === 'x86' ? 'x64' : null;
+    const suggested = assets.find(a => a.os === os && os !== 'ubuntu' &&
+      (os === 'macos' ? a.arch === architecture : !architecture || a.arch === architecture));
+    if (suggested) select.value = suggested.url;
+    else {
+      const prompt = os === 'macos' ? 'Choose your Mac processor' : os === 'ubuntu' ? 'Choose your Ubuntu version' : 'Choose a platform';
+      select.add(new Option(prompt, ''), 0);
+      select.selectedIndex = 0;
+    }
+    const choose = () => {
+      const file = assets.find(a => a.url === select.value);
+      link.textContent = (preview ? 'Download local preview ' : 'Download ') + manifest.version;
+      if (!file) {
+        link.removeAttribute('href');
+        link.removeAttribute('title');
+        link.setAttribute('aria-disabled', 'true');
+        return;
+      }
+      link.removeAttribute('aria-disabled');
+      link.href = new URL(file.url, location.origin).href;
+      link.title = 'SHA-256 ' + file.sha256;
+    };
+    select.onchange = choose;
+    choose();
+    const heading = document.createElement('span');
+    heading.textContent = preview ? 'Development ZIP · Mac only' : 'Other platforms';
+    element.replaceChildren(link, heading, select);
+  } catch {
+    element.textContent = 'No matching installer is published for this editor yet. You can connect an installed helper.';
   }
 }
+
 
 // ---- terminals -------------------------------------------------------------------
 

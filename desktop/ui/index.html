@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Ferrocode</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <span class="dot" id="dot"></span>
+      <span id="status">starting</span>
+    </header>
+
+    <section>
+      <h2>Connect a browser</h2>
+      <p class="hint">Choose Connect in the editor’s Terminal panel. Check the site and request ID before entering the code there. A paired browser can run commands on this computer.</p>
+      <ul id="requests" class="addresses"></ul>
+    </section>
+    <section>
+      <h2>Paired browsers</h2>
+      <ul id="devices" class="addresses"></ul>
+    </section>
+    <section class="grows">
+      <h2>Activity</h2>
+      <pre id="log" class="log"></pre>
+    </section>
+
+    <footer>
+      <p id="error" class="error hidden"></p>
+      <button id="retry" class="hidden">Start the helper again</button>
+      <label class="check">
+        <input type="checkbox" id="autostart" />
+        Start at login
+      </label>
+      <button id="reset">Revoke all</button>
+      <button id="quit" class="danger">Quit</button>
+    </footer>
+
+    <script src="app.js"></script>
+  </body>
+</html>

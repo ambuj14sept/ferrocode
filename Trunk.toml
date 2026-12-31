@@ -10,5 +10,5 @@ dist = "dist"
 ignore = ["helper", "helper/**", "e2e", "e2e/**", "README.md"]
 
 [serve]
-address = "127.0.0.1"
+addresses = ["127.0.0.1"]
 port = 8080

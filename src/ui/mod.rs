@@ -319,9 +319,13 @@ fn StatusBar() -> impl IntoView {
     };
     let helper_label = move || match state.helper.get() {
         HelperStatus::NotPaired => "Terminal: not set up",
-        HelperStatus::Offline => "Terminal: helper not running",
+        HelperStatus::Offline => "Terminal: disconnected",
+        HelperStatus::Launching => "Terminal: connecting…",
+        HelperStatus::Pairing(_) => "Terminal: awaiting approval",
+        HelperStatus::SetupError(_) => "Terminal: connection needs attention",
+        HelperStatus::ProjectError(_) => "Terminal: project unavailable",
         HelperStatus::Connected => "Terminal: connected",
-        HelperStatus::Opening => "Terminal: mounting…",
+        HelperStatus::Opening => "Terminal: preparing project…",
         HelperStatus::Attached { .. } => "Terminal: ready",
     };
     let unpushed = move || {

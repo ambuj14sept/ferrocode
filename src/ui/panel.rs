@@ -73,6 +73,13 @@ fn TerminalPanel() -> impl IntoView {
     let state = expect_context::<AppState>();
     let host = NodeRef::<html::Div>::new();
     let address = RwSignal::new(String::new());
+    let port = RwSignal::new(helper::initial_port());
+    let files = NodeRef::<html::Div>::new();
+    Effect::new(move |_| {
+        if let Some(el) = files.get() {
+            helper::installers(&el.into(), ferrocode_core::protocol::PROTOCOL_VERSION);
+        }
+    });
     let pairing_error = RwSignal::new(None::<String>);
 
     let attached = move || {
@@ -106,12 +113,16 @@ fn TerminalPanel() -> impl IntoView {
     let new_shell = move |_| helper::select_terminal(state, TermTarget::New);
     let summary = move || match state.helper.get() {
         HelperStatus::NotPaired => "Not connected to a helper".to_string(),
-        HelperStatus::Offline => "The helper is not running".to_string(),
+        HelperStatus::Offline => "Disconnected · retrying".to_string(),
+        HelperStatus::Launching => "Connecting to this computer…".into(),
+        HelperStatus::Pairing(_) => "Waiting for approval".into(),
+        HelperStatus::SetupError(_) => "Connection needs attention".into(),
+        HelperStatus::ProjectError(_) => "Could not prepare project".into(),
         HelperStatus::Connected => "Helper connected".to_string(),
-        HelperStatus::Opening => "Mounting the repository…".to_string(),
+        HelperStatus::Opening => "Preparing project…".to_string(),
         HelperStatus::Attached { folder } => folder,
     };
-    let pair = move || match helper::pair(state, &address.get_untracked()) {
+    let pair = move || match helper::pair(&address.get_untracked()) {
         Ok(()) => {
             pairing_error.set(None);
             address.set(String::new());
@@ -121,59 +132,60 @@ fn TerminalPanel() -> impl IntoView {
 
     let help = move || {
         match state.helper.get() {
-        HelperStatus::NotPaired => view! {
+        HelperStatus::NotPaired | HelperStatus::Launching | HelperStatus::Offline | HelperStatus::SetupError(_) => view! {
             <div class="terminal-help">
-                <p class="terminal-help-title">"A real terminal, on this computer"</p>
-                <p>
-                    "The terminal runs your own shell and tools, in a folder that shows this \
-                     repository without cloning it. It needs the ferrocode helper running here:"
-                </p>
-                <pre>"cargo run --release -p ferrocode-helper -- serve"</pre>
-                <p>"Then open the address it prints, or paste it here:"</p>
+                <p class="terminal-help-title">"Use a local terminal"</p>
+                <p>"Install Ferrocode Helper once. It runs your own shell and can download the full project. Git is required. Editing works without it."</p>
+                <div class="helper-downloads" node_ref=files>"Checking for installers…"</div>
+                {move || match state.helper.get(){
+                    HelperStatus::SetupError(note)=>Some(view!{<p role="alert" class="form-error">{note}</p>}),
+                    _=>None
+                }}
                 <div class="terminal-pair">
-                    <input
-                        type="text"
-                        placeholder="http://localhost:8080/#helper=…"
-                        spellcheck="false"
-                        prop:value=move || address.get()
-                        on:input=move |ev| address.set(event_target_value(&ev))
-                        on:keydown=move |ev| {
-                            if ev.key() == "Enter" {
-                                pair();
-                            }
-                        }
-                    />
-                    <button class="btn" on:click=move |_| pair()>
-                        "Connect"
+                    <button class="btn btn-primary" on:click=move |_|helper::start_setup(state,port.get_untracked(),true)>"Open Ferrocode Helper"</button>
+                    <button class="btn helper-connect" on:click=move |_|helper::start_setup(state,port.get_untracked(),false)>
+                        {move || if state.helper.get()==HelperStatus::NotPaired {"Connect"} else {"Retry"}}
                     </button>
+                    <Show when=move || !matches!(state.helper.get(),HelperStatus::NotPaired)>
+                        <button class="btn btn-quiet" on:click=move |_|helper::unpair(state)>"Re-pair"</button>
+                    </Show>
+                </div>
+                <details>
+                    <summary>"Open manually or change port"</summary>
+                    <p>"Start Ferrocode from Applications or your app menu. Allow local network access in the browser, then press Retry."</p>
+                    <label>"Local port " <input class="helper-port" type="number" min="1" max="65535"
+                        prop:value=move || port.get().to_string()
+                        on:input=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<u16>() { port.set(value) } } /></label>
+                </details>
+            </div>
+        }.into_any(),
+        HelperStatus::Pairing(request) => view!{
+            <div class="terminal-help">
+                <p class="terminal-help-title">"Approve this browser · "{request}</p>
+                <p>"Match the site and request ID in the helper. Enter its code within 75 seconds to allow this site to run commands locally."</p>
+                <div class="terminal-pair">
+                    <input class="helper-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="8-digit code"
+                        prop:value=move ||address.get() on:input=move |ev|address.set(event_target_value(&ev))
+                        on:keydown=move |ev| { if ev.key()=="Enter" { pair() } } />
+                    <button class="btn btn-primary helper-approve" on:click=move |_|pair()>"Approve"</button>
+                    <button class="btn" on:click=move |_|helper::unpair(state)>"Cancel"</button>
                 </div>
                 {move || pairing_error.get().map(|error| view! { <p class="form-error">{error}</p> })}
             </div>
-        }
-        .into_any(),
-        HelperStatus::Offline => view! {
+        }.into_any(),
+        HelperStatus::ProjectError(note)=>view!{
             <div class="terminal-help">
-                <p class="terminal-help-title">"The helper is not running"</p>
-                <p>"Start it on this computer; the editor reconnects by itself:"</p>
-                <pre>"cargo run --release -p ferrocode-helper -- serve"</pre>
-                <div class="terminal-pair">
-                    <button class="btn" on:click=move |_| helper::reconnect(state)>
-                        "Try now"
-                    </button>
-                    <button class="btn btn-quiet" on:click=move |_| helper::unpair(state)>
-                        "Forget this helper"
-                    </button>
-                </div>
+                <p role="alert">{note}</p>
+                <button class="btn" on:click=move |_|helper::remount(state)>"Retry"</button>
             </div>
-        }
-        .into_any(),
+        }.into_any(),
         HelperStatus::Connected => view! {
             <div class="terminal-help">
                 <p class="terminal-help-title">"Helper connected"</p>
                 <p>
                     {move || {
                         if state.workspace.with(Option::is_some) {
-                            "The repository is not mounted. The Output tab says why."
+                            "Allow local access to prepare this project, or keep editing in your browser."
                         } else {
                             "Open a repository to get a terminal in it."
                         }
@@ -182,7 +194,7 @@ fn TerminalPanel() -> impl IntoView {
                 <Show when=move || state.workspace.with(Option::is_some)>
                     <div class="terminal-pair">
                         <button class="btn" on:click=move |_| helper::remount(state)>
-                            "Mount it again"
+                            "Prepare project"
                         </button>
                     </div>
                 </Show>
@@ -191,8 +203,10 @@ fn TerminalPanel() -> impl IntoView {
         .into_any(),
         HelperStatus::Opening => view! {
             <div class="terminal-help">
-                <p class="terminal-help-title">"Mounting the repository…"</p>
-                <p>"Nothing is cloned: files are downloaded when a program reads them."</p>
+                <p class="terminal-help-title">"Preparing project…"</p>
+                <p>"Git may download the full project to a local working folder."</p>
+                <progress aria-label="Preparing project"></progress>
+                <button class="btn btn-quiet" on:click=move |_|helper::cancel_setup(state)>"Cancel setup"</button>
             </div>
         }
         .into_any(),
@@ -301,9 +315,12 @@ fn when_text(seconds: u64) -> String {
 fn BuildsPanel() -> impl IntoView {
     let state = expect_context::<AppState>();
     let connected = move || {
-        state
-            .helper
-            .with(|status| !matches!(status, HelperStatus::NotPaired | HelperStatus::Offline))
+        state.helper.with(|status| {
+            matches!(
+                status,
+                HelperStatus::Connected | HelperStatus::Attached { .. } | HelperStatus::Opening
+            )
+        })
     };
 
     let row = move |build: Artifact| {
@@ -317,7 +334,7 @@ fn BuildsPanel() -> impl IntoView {
                 ""
             }
         );
-        let download = helper::artifact_url(&build.id);
+        let download = build.id.clone();
         let published = build.published_url.clone();
         let (publish_id, delete_id) = (build.id.clone(), build.id.clone());
         let name = build.name.clone();
@@ -341,15 +358,9 @@ fn BuildsPanel() -> impl IntoView {
                             </a>
                         }
                     })}
-                {download
-                    .map(|url| {
-                        view! {
-                            <a class="btn btn-quiet" href=url download=name title="Download to this browser">
-                                <i class="codicon codicon-desktop-download"></i>
-                                "Download"
-                            </a>
-                        }
-                    })}
+                <button class="btn btn-quiet build-download" on:click=move |_|helper::download_artifact(state,download.clone(),name.clone())>
+                    <i class="codicon codicon-desktop-download"></i>"Download"
+                </button>
                 <button
                     class="btn btn-quiet"
                     title="Upload to a GitHub release of the repository, tagged at the commit it was built from"

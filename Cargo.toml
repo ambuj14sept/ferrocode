@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "core", "helper"]
+members = [".", "core", "helper", "native"]
 # `cargo build` and trunk keep building only the browser app; the helper is
 # native and is built with `cargo build -p ferrocode-helper`.
 default-members = ["."]

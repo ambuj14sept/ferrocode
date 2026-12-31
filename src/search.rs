@@ -12,7 +12,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::state::{AppState, SearchStatus};
-use crate::{actions, helper};
+use crate::helper;
 
 /// The most matches one search reports in all.
 pub(crate) const MAX_MATCHES: usize = 1000;

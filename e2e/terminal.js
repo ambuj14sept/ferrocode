@@ -94,12 +94,11 @@ async function until(what, probe, timeout = 30000) {
   const helperLog = fs.openSync(path.join(OUT, 'terminal-helper.log'), 'w');
   const helper = spawn(
     HELPER,
-    ['serve', '--port', String(helperPort), '--cache-dir', path.join(root, 'cache'), '--mount-root', path.join(root, 'mnt'), '--log-level', 'debug', ...ALLOW_PAGE],
-    { env: { ...process.env, SHELL: '/bin/sh' }, stdio: ['ignore', 'ignore', helperLog] },
+    ['serve', '--port', String(helperPort), '--cache-dir', path.join(root, 'cache'), '--data-dir', path.join(root, 'data'), '--mount-root', path.join(root, 'mnt'), '--log-level', 'debug', ...ALLOW_PAGE],
+    { env: { ...process.env, SHELL: '/bin/sh' }, stdio: ['pipe', 'pipe', helperLog] },
   );
   const API = `http://127.0.0.1:${apiPort}`;
-  const secretFile = path.join(root, 'cache', 'pairing-secret');
-  const secret = await until('the helper to start', () => (fs.existsSync(secretFile) ? fs.readFileSync(secretFile, 'utf8').trim() : null));
+  const pairBrowser = require('./pair')(helper, APP, helperPort);
   await until('the API to start', () => fetch(`${API}/repos/demo/site`).then((r) => r.ok, () => false));
 
   const browser = await puppeteer.launch({
@@ -188,7 +187,7 @@ async function until(what, probe, timeout = 30000) {
   let failed = null;
   try {
     // ---- 1. pair through the address, open the repository -----------------------
-    await page.goto(`${APP}#helper=${helperPort}:${secret}`, { waitUntil: 'networkidle2' });
+    await pairBrowser(page);
     await page.waitForSelector('.welcome');
     check('the pairing secret is removed from the address bar', !(await page.evaluate(() => location.href)).includes('helper='));
     await until('the helper connection', async () => (await text('.statusbar')).includes('Terminal: connected'));
@@ -311,8 +310,15 @@ async function until(what, probe, timeout = 30000) {
     await page.waitForSelector('.build-row');
     const build = await text('.build-row .build-main');
     check('the Builds tab lists it with what it is and where it came from', build.includes('demo') && build.includes('executable') && build.includes('demo/site @') && build.includes('uncommitted changes'), build);
-    const href = await page.$eval('.build-row a[download]', (a) => a.href);
-    const downloaded = Buffer.from(await (await fetch(href)).arrayBuffer());
+    const downloads = path.join(root, 'downloads');
+    fs.mkdirSync(downloads);
+    const cdp = await page.createCDPSession();
+    await cdp.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
+    await page.click('.build-download');
+    const downloaded = await until('the local download', () => {
+      const name = fs.readdirSync(downloads).find(n => !n.endsWith('.crdownload'));
+      return name && fs.readFileSync(path.join(downloads, name));
+    });
     const built = fs.readFileSync(path.join(root, 'cache', 'targets', 'demo', 'site', 'debug', 'demo'));
     check('the stored binary downloads intact', downloaded.equals(built), `${downloaded.length} bytes`);
     await shot('t02-builds.png');
@@ -413,7 +419,7 @@ async function until(what, probe, timeout = 30000) {
     const other = await otherContext.newPage();
     other.on('pageerror', (err) => consoleLines.push(`[pageerror] ${err.message}`));
     other.on('dialog', (dialog) => dialog.accept());
-    await other.goto(`${APP}#helper=${helperPort}:${secret}`, { waitUntil: 'networkidle2' });
+    await pairBrowser(other);
     await other.waitForSelector('.welcome .btn-primary');
     await openRepo(other, 'site', true);
     await other.click('.statusbar .status-button[title="Toggle the terminal"]');

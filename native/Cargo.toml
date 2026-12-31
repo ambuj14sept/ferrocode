@@ -1,0 +1,19 @@
+[package]
+name = "ferrocode-native"
+version = "0.1.0"
+edition = "2021"
+description = "The portable native core of the helper: real terminals and the IPC channel, the same on macOS, Linux and Windows"
+
+[dependencies]
+portable-pty = "0.9"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+getrandom = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
