@@ -559,6 +559,10 @@ impl crate::backend::RepoBackend for Workspace {
         &self.folder
     }
 
+    fn search_root(&self) -> crate::backend::SearchRoot<'_> {
+        crate::backend::SearchRoot::Mounted(&self.fs)
+    }
+
     fn state_dir(&self) -> &Path {
         &self.state_dir
     }

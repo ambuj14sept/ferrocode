@@ -135,8 +135,27 @@ export async function ws_connect(port, protocol, onOpen, onMessage, onClose) {
       try { localStorage.setItem(PORT_KEY, String(port)); } catch {}
       onOpen();
     };
-    ws.onmessage = event => { if (active() && typeof event.data === 'string') onMessage(event.data); };
-    ws.onclose = () => { if (active()) { socket = null; session = null; onClose(opened, 'offline'); } };
+    // A modal confirmation can pump a nested event loop in Firefox. Keep
+    // delivery ordered without re-entering the same Rust FnMut callback.
+    const messages = [];
+    let delivering = false;
+    ws.onmessage = ({data}) => {
+      if (!active() || typeof data !== 'string') return;
+      messages.push(data);
+      if (delivering) return;
+      delivering = true;
+      try {
+        for (let i = 0; i < messages.length && active(); i++) onMessage(messages[i]);
+      } finally {
+        messages.length = 0;
+        delivering = false;
+      }
+    };
+    ws.onclose = () => {
+      if (!active()) return;
+      ws_close();
+      onClose(opened, 'offline');
+    };
   } catch (error) {
     if (active()) onClose(false, error.message || 'offline');
   }

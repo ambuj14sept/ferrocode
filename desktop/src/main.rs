@@ -51,7 +51,9 @@ fn valid_links(urls: &[tauri::Url]) -> bool {
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if !args.is_empty() && args != ["--hidden"] && args != ["ferrocode://open"] {
-        return;
+        // Let an invoking launcher distinguish a rejected URI from a
+        // successful hand-off to an already running instance.
+        std::process::exit(2);
     }
     tauri::Builder::default()
         .manage(Sidecar::default())

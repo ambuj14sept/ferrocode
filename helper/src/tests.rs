@@ -802,6 +802,31 @@ async fn a_change_that_was_committed_follows_later_commits() {
     );
 }
 
+#[tokio::test]
+async fn mounted_search_sees_immediate_edits_and_deletions_without_a_mount_cache() {
+    let fixture = fixture();
+    let (fs, _) = open(&fixture, 0).await;
+    fs.apply_edit("notes.txt", Some(b"instant-search")).unwrap();
+    fs.apply_edit("src/main.rs", Some(b"instant-search"))
+        .unwrap();
+    fs.apply_edit("removed.txt", Some(b"instant-search"))
+        .unwrap();
+    fs.apply_edit("removed.txt", None).unwrap();
+    let mut found = Vec::new();
+    crate::server::search_folder(
+        crate::backend::SearchRoot::Mounted(&fs),
+        "instant-search",
+        false,
+        false,
+        &mut |path, _| {
+            found.push(path);
+            true
+        },
+    )
+    .await;
+    assert_eq!(found, ["notes.txt", "src/main.rs"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_index_marks_untouched_files_so_git_need_not_read_them() {
     let fixture = fixture();
@@ -819,7 +844,11 @@ async fn the_index_marks_untouched_files_so_git_need_not_read_them() {
 
     let cargo = entry("Cargo.toml");
     assert_eq!(cargo.mode, 0o100644);
-    let (size, _, file_id) = cargo.untouched.unwrap();
+    let (size, stamp, file_id) = cargo.untouched.unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert!(u64::from(stamp) < now.as_secs(), "avoid a racy Git index");
     assert_eq!(size, 24);
     assert_eq!(file_id, id(&fs, "Cargo.toml").await);
     assert_eq!(entry("link").mode, 0o120000);
@@ -1304,8 +1333,8 @@ mod mounted {
 /// The helper searches a folder for a query: text files in nested folders
 /// are searched in path order, `.git` and binary files are not, and the
 /// case and whole-word options reach the matcher.
-#[test]
-fn a_folder_is_searched_for_text() {
+#[tokio::test]
+async fn a_folder_is_searched_for_text() {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let root = std::env::temp_dir().join(format!(
         "ferrocode-search-{}-{}",
@@ -1323,22 +1352,22 @@ fn a_folder_is_searched_for_text() {
     std::fs::write(root.join(".git/config"), "hello in git\n").unwrap();
     std::fs::write(root.join("blob.bin"), [0x00, b'h', b'e', b'l', b'l', b'o', 0x00]).unwrap();
 
+    let source = crate::backend::SearchRoot::Folder(&root);
     let mut found = Vec::new();
-    let (files, truncated) = crate::server::search_folder(
-        &root,
-        "hello",
-        false,
-        false,
-        &mut |path, matches| {
+    let (files, truncated) =
+        crate::server::search_folder(source, "hello", false, false, &mut |path, matches| {
             found.push((path, matches));
             true
-        },
-    );
+        })
+        .await;
     // Three files were read; the binary one had nothing searchable.
     assert_eq!(files, 3);
     assert!(!truncated);
     assert_eq!(
-        found.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
+        found
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
         ["notes.txt", "src/deep/main.rs"],
         "path order, .git and binaries skipped"
     );
@@ -1350,27 +1379,30 @@ fn a_folder_is_searched_for_text() {
 
     // Case-sensitive: only the lowercase one.
     found.clear();
-    crate::server::search_folder(&root, "Hello", true, false, &mut |path, matches| {
+    crate::server::search_folder(source, "Hello", true, false, &mut |path, matches| {
         found.push((path, matches));
         true
-    });
+    })
+    .await;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, "notes.txt");
 
     // Whole word: "hello" in `println!("hello")` still counts.
     found.clear();
-    crate::server::search_folder(&root, "hello", false, true, &mut |path, matches| {
+    crate::server::search_folder(source, "hello", false, true, &mut |path, matches| {
         found.push((path, matches));
         true
-    });
+    })
+    .await;
     assert_eq!(found.len(), 2);
 
     // Stopping from the callback ends the walk early.
     let mut seen = 0;
-    let (files, _) = crate::server::search_folder(&root, "e", false, false, &mut |_, _| {
+    let (files, _) = crate::server::search_folder(source, "e", false, false, &mut |_, _| {
         seen += 1;
         seen < 1
-    });
+    })
+    .await;
     assert_eq!(seen, 1);
     assert!(files >= 1);
     let _ = std::fs::remove_dir_all(&root);

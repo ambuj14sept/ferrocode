@@ -245,6 +245,44 @@ fn shell_job(
     }
 }
 
+/// portable-pty creates ConPTY with INHERIT_CURSOR. A new shell can start
+/// before a browser attaches, so answer its initial cursor query locally.
+/// Keep later queries for xterm and never replay the handshake to followers.
+#[cfg(any(windows, test))]
+fn conpty_start(reader: &mut dyn Read, ready: std::sync::mpsc::Sender<bool>) -> Vec<u8> {
+    const QUERY: &[u8] = b"\x1b[6n";
+    let mut prefix = Vec::with_capacity(QUERY.len());
+    for expected in QUERY {
+        let mut byte = [0];
+        if reader.read_exact(&mut byte).is_err() {
+            break;
+        }
+        prefix.push(byte[0]);
+        if byte[0] != *expected {
+            break;
+        }
+    }
+    let queried = prefix == QUERY;
+    // If the writer has already stopped waiting, forward the query intact.
+    if ready.send(queried).is_ok() && queried {
+        prefix.clear();
+    }
+    prefix
+}
+
+#[cfg(any(windows, test))]
+fn conpty_reply(
+    writer: &mut dyn Write,
+    ready: std::sync::mpsc::Receiver<bool>,
+) -> std::io::Result<()> {
+    // Some console versions start without a query. Never block input indefinitely.
+    if let Ok(true) = ready.recv_timeout(Duration::from_secs(3)) {
+        writer.write_all(b"\x1b[1;1R")?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
 impl Terminal {
     /// Starts the user's login shell in `cwd`. `set` is added to the
     /// environment the helper itself runs in and `unset` removed from it.
@@ -307,12 +345,22 @@ impl Terminal {
         let total = Arc::new(AtomicU64::new(0));
         // Dropped by the reader when the terminal has nothing more to give.
         let (reading, read_done) = std::sync::mpsc::channel::<()>();
+        #[cfg(windows)]
+        let (cursor, startup) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name(format!("term-{number}-out"))
             .spawn({
                 let (output, total) = (Arc::clone(&output), Arc::clone(&total));
                 move || {
                     let _reading = reading;
+                    #[cfg(windows)]
+                    {
+                        let prefix = conpty_start(&mut reader, cursor);
+                        if !prefix.is_empty() {
+                            total.fetch_add(prefix.len() as u64, Ordering::Relaxed);
+                            output.push(&prefix);
+                        }
+                    }
                     let mut buffer = [0u8; 16 * 1024];
                     loop {
                         match reader.read(&mut buffer) {
@@ -381,6 +429,10 @@ impl Terminal {
         std::thread::Builder::new()
             .name(format!("term-{number}-in"))
             .spawn(move || {
+                #[cfg(windows)]
+                if conpty_reply(&mut writer, startup).is_err() {
+                    return;
+                }
                 while let Ok(bytes) = typed.recv() {
                     if writer
                         .write_all(&bytes)
@@ -537,6 +589,29 @@ impl Drop for Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conpty_answers_only_the_initial_cursor_request_before_queued_input() {
+        for (mut stream, visible, reply) in [
+            (
+                &b"\x1b[6nprompt\x1b[6n"[..],
+                &b"prompt\x1b[6n"[..],
+                &b"\x1b[1;1R"[..],
+            ),
+            (b"\x1b[?25hprompt", b"\x1b[?25hprompt", b""),
+            (b"prompt", b"prompt", b""),
+            (b"\x1b[6", b"\x1b[6", b""),
+        ] {
+            let (cursor, startup) = std::sync::mpsc::channel();
+            let mut forwarded = conpty_start(&mut stream, cursor);
+            forwarded.extend_from_slice(stream);
+            let mut input = Vec::new();
+            conpty_reply(&mut input, startup).unwrap();
+            input.extend_from_slice(b"pwd\r");
+            assert_eq!(forwarded, visible);
+            assert_eq!(input, [reply, b"pwd\r"].concat());
+        }
+    }
 
     fn text(step: &Step) -> String {
         String::from_utf8_lossy(&step.bytes).into_owned()

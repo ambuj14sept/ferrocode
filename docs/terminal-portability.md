@@ -359,3 +359,17 @@ Local preview v0.1.0 built with `node scripts/preview-mac.mjs`. The size and dig
 | --- | --- |
 | `target/editor-preview/installers/Ferrocode-preview-arm64.zip` | `45de53a142f4304e59c209e4cfbb5170bb4a5325d07760e85420cad8b85a9ae6` |
 | `target/editor-preview/installers/Ferrocode-preview-x64.zip` | `91ddb329b8db66aa30272a65d9eeb8e1b7e5bc5f36f4ac3dd91b82455c772d39` |
+
+## Follow-up to [Actions run 53048212964](https://github.com/ambuj14sept/ferrocode/actions/runs/53048212964)
+
+The push at `ee9cf1f` passed 13 jobs and failed 14. All six desktop packages built. The Mac and Windows browser jobs stopped before opening a browser. All three Ubuntu Firefox jobs passed 27 of 28 checks, then reported a WebAssembly callback error.
+
+- `native/src/terminal.rs` answers ConPTY's initial cursor request before sending queued input. The test checks that later requests still reach the terminal.
+- `helper/src/server.rs` keeps the helper running if the OS cannot register Ctrl+C. The Windows approval test exercises a console-less sidecar. The installed launcher check in `scripts/installed-helper.mjs` invokes the system URI handler from the installation directory and reports early exits. Both launches must still reach one live helper.
+- `.github/workflows/ci.yml` and `scripts/preview-mac.mjs` pass the executable to lipo before the architecture list. The serve fixtures send the requested commit's tree, check the initial Git head and compare the shell directory with the folder returned by the helper.
+- Mounted searches use the live filesystem through `helper/src/{backend,workspace,fs,server}.rs` so that directory caching cannot hide new edits. Initial base file times precede Git's index, including on a fresh commit. Standard folders still use the disk walker.
+- `js/{helper,tabs}_bridge.js` serializes nested message delivery and ignores late lock aborts after release. The two-profile browser suite records the failing stage and stack. The Firefox and Windows launch logs from the original run did not establish the exact causes, so these fixes need confirmation on hosted runners.
+
+Local verification passed 56 core, 59 helper, 8 native, 1 desktop and 7 JavaScript tests. The release web build, WASM check, native test compilation for Linux and Windows, workflow YAML and Bash checks passed. The revised lipo command verified both executables in existing Intel and Apple Silicon builds.
+
+The sandbox refused socket creation for five mount tests, eight serve tests, one approval test, one IPC test and the browser harness. Full helper cross-checks stopped in ring because Windows headers and the Linux cross-compiler were unavailable. Push a new commit to a test-enabled branch for the full matrix. Re-running the old run would test the old source.

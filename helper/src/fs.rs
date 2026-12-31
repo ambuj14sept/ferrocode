@@ -420,9 +420,36 @@ impl Tree {
 }
 
 impl RepoFs {
+    /// Read through the same filesystem as the mount, bypassing the kernel's
+    /// cached directory entries. Snapshot names only, never lock across fetches.
+    pub async fn visit_files(
+        &self,
+        max_bytes: u32,
+        visit: &mut (dyn FnMut(String, Vec<u8>) -> bool + Send),
+    ) {
+        let mut files = self.tree.read().unwrap().files_below(ROOT);
+        files.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+        for (id, path) in files {
+            if path.split('/').any(|part| part == GIT_POINTER) {
+                continue;
+            }
+            let Ok(attr) = self.attr_of(id) else { continue };
+            if !matches!(attr.ftype, ftype3::NF3REG) || attr.size > u64::from(max_bytes) {
+                continue;
+            }
+            if let Ok((bytes, true)) = self.read(id, 0, max_bytes).await {
+                if !visit(path, bytes) {
+                    break;
+                }
+            }
+        }
+    }
+
     pub fn new(config: FsConfig) -> Result<Self, String> {
         let commit_time = nfstime3 {
-            seconds: config.commit_time,
+            // Git re-reads every entry as a potential same-second change
+            // if a freshly created commit is as new as the index itself.
+            seconds: config.commit_time.min(now().seconds.saturating_sub(2)),
             nseconds: 0,
         };
         let upper_root = config.state_dir.join("upper");

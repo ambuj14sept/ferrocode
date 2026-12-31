@@ -58,7 +58,7 @@ for (const [rust,arch] of targets) {
     const check = join(extracted,config.productName + '.app');
     run('codesign','--verify','--deep','--strict',check);
     for (const binary of [exe,'ferrocoded']) {
-      run('lipo','-verify_arch',rust === 'aarch64' ? 'arm64' : rust,join(check,'Contents/MacOS',binary));
+      run('lipo',join(check,'Contents/MacOS',binary),'-verify_arch',rust === 'aarch64' ? 'arm64' : rust);
     }
     const scheme = execFileSync('plutil',['-extract','CFBundleURLTypes.0.CFBundleURLSchemes.0',
       'raw',join(check,'Contents/Info.plist')],{encoding:'utf8'}).trim();

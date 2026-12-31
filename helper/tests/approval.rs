@@ -33,6 +33,12 @@ async fn only_approved_browsers_can_upgrade_and_revocation_closes_live_connectio
         .arg(root.join("data"))
         .arg("--cache-dir")
         .arg(root.join("cache"));
+    #[cfg(windows)]
+    {
+        // Match the Tauri sidecar's CREATE_NO_WINDOW launch.
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
     // A second launch must leave a running helper's data and CLI untouched.
     let mut duplicate = tokio::process::Command::from(command);
     let result = tokio::time::timeout(

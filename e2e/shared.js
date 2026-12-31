@@ -1,6 +1,6 @@
 // Exercise the same real helper with two independently paired browser profiles.
 // Windows runners use PowerShell. Unix runners start /bin/sh.
-module.exports = async function shared({ browser, page, openRepo, pairBrowser, check, helper }) {
+module.exports = async function shared({ browser, page, openRepo, pairBrowser, check, helper, trackErrors }) {
   const windows = process.platform === 'win32';
   const toggle = '.statusbar [title="Toggle the terminal"]';
   const live = async (tab, count, id) => {
@@ -25,6 +25,7 @@ module.exports = async function shared({ browser, page, openRepo, pairBrowser, c
   await has(page, 'first-42');
   const profile = await browser.createBrowserContext();
   const secondPage = await profile.newPage();
+  trackErrors(secondPage);
   secondPage.on('dialog', d => d.accept());
   const request = await pairBrowser(secondPage);
   await openRepo(secondPage, 'site', true);

@@ -25,70 +25,38 @@ function lockName(id) {
  * `onLost(id)` fires once if another tab takes over later.
  */
 export function claim(id, onLost) {
-  if (!navigator.locks) return Promise.resolve('solo');
-  release(id);
-  return new Promise((resolve) => {
-    let settled = false;
-    navigator.locks.request(lockName(id), { ifAvailable: true }, async (lock) => {
-      if (!lock) {
-        if (!settled) {
-          settled = true;
-          resolve('taken');
-        }
-        return;
-      }
-      if (!settled) {
-        settled = true;
-        resolve('held');
-      }
-      // Holding the lock is keeping this promise pending. The resolver is
-      // kept for release(); the lock frees when this promise settles, or
-      // when the request is aborted by a steal, or when the tab closes.
-      await new Promise((release) => held.set(id, { release, onLost }));
-      held.delete(id);
-    }).catch(() => {
-      // The request was aborted: another tab stole the lock from this tab.
-      held.delete(id);
-      if (!settled) {
-        settled = true;
-        resolve('taken');
-      }
-      try {
-        onLost(id);
-      } catch (error) {
-        console.error('[ferrocode] on-lost callback failed', error);
-      }
-    });
-  });
+  return request(id, onLost, { ifAvailable: true });
 }
 
-/**
- * Takes editing over from whichever tab holds it (that tab is told it lost).
- * Resolves "held", or "solo" when the browser cannot coordinate tabs.
- */
+/** Takes editing over from whichever tab holds it. */
 export function steal(id, onLost) {
+  return request(id, onLost, { steal: true });
+}
+
+function request(id, onLost, options) {
   if (!navigator.locks) return Promise.resolve('solo');
   release(id);
   return new Promise((resolve) => {
-    let settled = false;
-    navigator.locks.request(lockName(id), { steal: true }, async (_lock) => {
-      if (!settled) {
-        settled = true;
-        resolve('held');
-      }
-      await new Promise((release) => held.set(id, { release, onLost }));
-      held.delete(id);
-    }).catch(() => {
-      held.delete(id);
-      if (!settled) {
-        settled = true;
+    const entry = { release: null };
+    navigator.locks.request(lockName(id), options, async (lock) => {
+      if (!lock) {
         resolve('taken');
+        return;
       }
-      try {
-        onLost(id);
-      } catch (error) {
-        console.error('[ferrocode] on-lost callback failed', error);
+      const holding = new Promise(done => { entry.release = done; });
+      held.set(id, entry);
+      resolve('held');
+      await holding;
+    }).catch(() => {
+      // A late abort after release must never call a dropped Rust closure
+      // or remove a newer claim for the same repository.
+      if (!entry.release) {
+        resolve('taken');
+        return;
       }
+      if (held.get(id) !== entry) return;
+      release(id);
+      onLost(id);
     });
   });
 }

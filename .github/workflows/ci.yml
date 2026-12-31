@@ -73,7 +73,7 @@ jobs:
           ditto "$mount/Ferrocode.app" "$app"
           plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$app/Contents/Info.plist" | grep -x ferrocode
           for binary in ferrocoded ferrocode-desktop; do
-            lipo -verify_arch "$(uname -m)" "$app/Contents/MacOS/$binary"
+            lipo "$app/Contents/MacOS/$binary" -verify_arch "$(uname -m)"
           done
           /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
           echo "INSTALLED_BIN=$app/Contents/MacOS" >> "$GITHUB_ENV"

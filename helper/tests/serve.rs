@@ -43,8 +43,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 /// The commit's files the way the editor sends them.
-fn tree(origin: &Path) -> Vec<TreeFile> {
-    git(origin, &["ls-tree", "-r", "-l", "HEAD"])
+fn tree(origin: &Path, head: &str) -> Vec<TreeFile> {
+    git(origin, &["ls-tree", "-r", "-l", head])
         .lines()
         .map(|line| {
             let (meta, path) = line.split_once('\t').unwrap();
@@ -309,13 +309,24 @@ impl Editor {
     ) -> (String, String) {
         self.send_open(owner, repo, branch, origin, head, changes, force)
             .await;
-        self.wait_for("the folder", |message, _| match message {
-            ServerMsg::Opened {
-                folder, head_sha, ..
-            } => Some((folder.clone(), head_sha.clone())),
-            _ => None,
-        })
-        .await
+        let opened = self
+            .wait_for("the folder", |message, _| match message {
+                ServerMsg::Opened {
+                    folder, head_sha, ..
+                } => Some((folder.clone(), head_sha.clone())),
+                _ => None,
+            })
+            .await;
+        // An open always delivers the repository's initial Git state. Check
+        // and consume it before asserting that other repositories stay quiet.
+        let initial = self
+            .wait_for("initial Git state", |message, _| match message {
+                ServerMsg::GitHead { sha, .. } => Some(sha.clone()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(initial, opened.1);
+        opened
     }
 
     /// Sends an open without waiting for what comes of it.
@@ -341,7 +352,7 @@ impl Editor {
                 name: "Editor User".into(),
                 email: "editor@example.com".into(),
             }),
-            tree: tree(origin),
+            tree: tree(origin, head),
             changes,
             force,
         })
@@ -507,7 +518,7 @@ async fn the_editor_drives_a_folder_a_terminal_git_and_builds() {
     editor.open_terminal(1).await;
     let out = editor.run("pwd").await;
     assert!(
-        out.contains("mnt/site"),
+        out.lines().any(|line| line.trim() == opened.0),
         "the shell starts in the folder: {out}"
     );
     let out = editor
@@ -589,7 +600,7 @@ async fn the_editor_drives_a_folder_a_terminal_git_and_builds() {
     editor
         .send(ClientMsg::Head {
             sha: third.clone(),
-            tree: tree(&origin),
+            tree: tree(&origin, &third),
         })
         .await;
     let out = editor

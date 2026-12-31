@@ -83,11 +83,22 @@ pub enum FileState {
     Deleted,
 }
 
+/// Search the live repository view, even before the OS refreshes an NFS directory.
+#[derive(Clone, Copy)]
+pub enum SearchRoot<'a> {
+    Folder(&'a Path),
+    #[cfg(unix)]
+    Mounted(&'a crate::fs::RepoFs),
+}
+
 /// The files of the repository a session has open.
 #[async_trait]
 pub trait RepoBackend: Send + Sync + 'static {
     /// Where the repository's files are, for terminals and search.
     fn folder(&self) -> &Path;
+    fn search_root(&self) -> SearchRoot<'_> {
+        SearchRoot::Folder(self.folder())
+    }
     /// Where this backend keeps its bookkeeping: what the editor was last
     /// sent, and conflict backups.
     fn state_dir(&self) -> &Path;

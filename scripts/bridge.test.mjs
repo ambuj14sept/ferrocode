@@ -31,6 +31,7 @@ let version = 4;
 let prompted = 0;
 let refuse = false;
 const urls = [];
+let liveSocket;
 const mac = text => createHmac('sha256', secret).update(text).digest();
 globalThis.WebSocket = class {
   constructor(url,protocol) {
@@ -40,6 +41,7 @@ globalThis.WebSocket = class {
       this.reply({protocol:version,nonce:this.nonce});
     } else {
       assert.match(protocol,/^ferrocode\.[0-9a-f]{64}$/);
+      liveSocket = this;
       queueMicrotask(()=>this.onopen?.());
     }
   }
@@ -82,6 +84,52 @@ test('pair once, reconnect, and reject a helper with invalid proof or wrong prot
   assert(urls.every(url=>/^ws:\/\/127\.0\.0\.1:7717\/(ws|pair)$/.test(url)));
   assert.equal(urls.filter(url=>url.endsWith('/ws')).length,2);
   bridge.ws_close();
+});
+
+test('modal events stay ordered and a disconnect discards old terminal messages', async () => {
+  version = 4;
+  refuse = false;
+  const delivered = [];
+  if (!credentials.has(7717)) assert.equal(await connect(), 'ready');
+  const emit = data => liveSocket.onmessage({data});
+  await bridge.ws_connect(7717, 4, () => {}, data => {
+    delivered.push('begin ' + data);
+    if (data === 'confirm') {
+      emit('output');
+      emit('cancel');
+    } else if (data === 'cancel') {
+      emit('stale');
+      bridge.ws_close();
+    }
+    delivered.push('end ' + data);
+  }, () => assert.fail('unexpected disconnect'));
+  emit('confirm');
+  emit('also stale');
+  assert.deepEqual(delivered, [
+    'begin confirm', 'end confirm', 'begin output', 'end output', 'begin cancel', 'end cancel',
+  ]);
+});
+
+test('late abort of a released tab lock cannot call an old WASM callback', async () => {
+  const source = readFileSync('js/tabs_bridge.js', 'utf8');
+  const tabs = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+  const aborts = [];
+  const lost = [];
+  const locks = { request: (_name, _options, hold) => new Promise((_, reject) => {
+    aborts.push(reject);
+    // Simulate a delayed abort even if release has already run.
+    void hold({});
+  }) };
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {locks} });
+  assert.equal(await tabs.claim('site', () => lost.push('old')), 'held');
+  tabs.release('site');
+  assert.equal(await tabs.steal('site', () => lost.push('new')), 'held');
+  aborts[0]();
+  await Promise.resolve();
+  assert.deepEqual(lost, []);
+  aborts[1]();
+  await Promise.resolve();
+  assert.deepEqual(lost, ['new']);
 });
 
 async function installerMenu(origin, manifest, platform = 'macOS', architecture = 'arm') {

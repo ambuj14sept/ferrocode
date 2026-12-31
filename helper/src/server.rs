@@ -408,10 +408,9 @@ async fn run_search(
     case_sensitive: bool,
     whole_word: bool,
 ) {
-    let folder = session.workspace.folder().to_path_buf();
     let out = session.out.clone();
     let (files, truncated) = search_folder(
-        &folder,
+        session.workspace.search_root(),
         &query,
         case_sensitive,
         whole_word,
@@ -422,7 +421,8 @@ async fn run_search(
             let _ = out.send(ServerMsg::SearchResults { id, path, matches });
             true
         },
-    );
+    )
+    .await;
     if session.search.load(Ordering::Relaxed) == id {
         let _ = out.send(ServerMsg::SearchDone {
             id,
@@ -442,16 +442,16 @@ const SEARCH_MAX_FILE: u64 = 2 * 1024 * 1024;
 /// file that has matches (its repository path and them); `on_file`
 /// returning false stops the walk. Returns how many files were looked at
 /// and whether the match limit cut the search short.
-pub(crate) fn search_folder(
-    folder: &std::path::Path,
+pub(crate) async fn search_folder(
+    root: crate::backend::SearchRoot<'_>,
     query: &str,
     case_sensitive: bool,
     whole_word: bool,
-    on_file: &mut dyn FnMut(String, Vec<TextMatch>) -> bool,
+    on_file: &mut (dyn FnMut(String, Vec<TextMatch>) -> bool + Send),
 ) -> (usize, bool) {
     let mut files = 0;
     let mut found = 0;
-    walk(folder, &mut |path, bytes| {
+    let mut visit = |path: String, bytes: Vec<u8>| {
         files += 1;
         if found >= SEARCH_LIMIT {
             return false;
@@ -465,7 +465,14 @@ pub(crate) fn search_folder(
         }
         found += matches.len();
         on_file(path, matches)
-    });
+    };
+    match root {
+        crate::backend::SearchRoot::Folder(folder) => walk(folder, &mut visit),
+        #[cfg(unix)]
+        crate::backend::SearchRoot::Mounted(fs) => {
+            fs.visit_files(SEARCH_MAX_FILE as u32, &mut visit).await
+        }
+    }
     (files, found >= SEARCH_LIMIT)
 }
 
@@ -805,7 +812,9 @@ pub async fn serve(options: ServeOptions, common: Common) -> Result<(), String> 
     let shutdown = async move {
         tokio::select! {
             Ok(()) = stopping => log::info!("companion requested shutdown"),
-            _ = tokio::signal::ctrl_c() => log::info!("Ctrl+C received"),
+            // The Windows desktop companion starts a console-less sidecar.
+            // Failing to register a console handler is not a shutdown signal.
+            Ok(()) = tokio::signal::ctrl_c() => log::info!("Ctrl+C received"),
             _ = async {
                 #[cfg(unix)]
                 terminate.recv().await;

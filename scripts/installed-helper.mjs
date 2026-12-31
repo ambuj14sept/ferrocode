@@ -31,7 +31,15 @@ export function inspectHelper(path) {
 }
 
 function openApp() {
-  if (windows) launchWith('powershell.exe',['-NoProfile','-NonInteractive','-Command',"Start-Process 'ferrocode://open'"]);
+  if (windows) launchWith('powershell.exe',['-NoProfile','-NonInteractive','-Command',[
+    "$ErrorActionPreference = 'Stop'",
+    "$start = New-Object System.Diagnostics.ProcessStartInfo",
+    "$start.UseShellExecute = $true",
+    "$start.FileName = '" + launch + "'",
+    "$start.WorkingDirectory = $env:INSTALLED_BIN",
+    "$app = [System.Diagnostics.Process]::Start($start)",
+    "if ($app) { Write-Host 'URI launcher PID' $app.Id; if ($app.WaitForExit(1200)) { Write-Host 'URI launcher exited' $app.ExitCode; if ($app.ExitCode -ne 0) { throw 'URI launcher failed' } } }",
+  ].join('; ')]);
   else if (mac) launchWith('/usr/bin/open',[launch]);
   else launchWith('gio',['open',launch]);
 }
@@ -67,7 +75,13 @@ async function checkLaunch() {
   openApp();
   const deadline = Date.now() + 45000;
   while (!await ready()) {
-    assert(Date.now() < deadline, 'Installed URI handler never started the helper');
+    if (Date.now() >= deadline) {
+      if (windows) {
+        launchWith('powershell.exe',['-NoProfile','-NonInteractive','-Command',
+          "Get-Process -Name ferrocode-desktop,ferrocoded,msedgewebview2 -ErrorAction SilentlyContinue | Select-Object Name,Id,Responding; exit 0"]);
+      }
+      assert.fail('Installed URI handler never started the helper on 127.0.0.1:7717');
+    }
     await sleep(400);
   }
   const first = helperPids();

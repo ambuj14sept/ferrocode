@@ -113,7 +113,11 @@ async function until(what, probe, timeout = 30000) {
   console.log('Browser under test', await browser.version());
   const page = await browser.newPage();
   page.on('console', (msg) => consoleLines.push(`[${msg.type()}] ${msg.text()}`));
-  page.on('pageerror', (err) => consoleLines.push(`[pageerror] ${err.message}`));
+  const trackErrors = tab => tab.on('pageerror', err => {
+    const stage = results.at(-1)?.name || 'startup';
+    consoleLines.push(`[pageerror] after ${stage}: ${err.message}\n${err.stack || ''}`);
+  });
+  trackErrors(page);
   page.acceptPrompt = dialog => dialog.accept();
   page.on('dialog', page.acceptPrompt);
 
@@ -205,7 +209,7 @@ async function until(what, probe, timeout = 30000) {
     check('the terminal panel shows where the working directory is', where.includes('workspaces') && where.endsWith('/demo/site'), where);
     await shot('s01-terminal.png');
 
-    await require('./shared')({ browser, page, openRepo, pairBrowser, check, helper });
+    await require('./shared')({ browser, page, openRepo, pairBrowser, check, helper, trackErrors });
     if (process.platform === 'win32') {
       await page.click('.terminal-host .xterm');
       await page.keyboard.type("git status --porcelain; echo ('project=' + (Test-Path Cargo.toml))\n");
