@@ -19,7 +19,7 @@ const os = require('os');
 const path = require('path');
 
 const PORT = Number(process.env.PORT || 8091);
-const REPO = process.env.GIT_REPO;
+const REPO = process.env.GIT_REPO && path.resolve(process.env.GIT_REPO);
 const TOKEN = process.env.GIT_TOKEN || '';
 if (!REPO) throw new Error('set GIT_REPO to a bare repository');
 
@@ -52,7 +52,7 @@ const releaseJson = (release) => ({
 
 const ENV = {
   ...process.env,
-  GIT_DIR: REPO,
+  GIT_DIR: '.',
   GIT_CONFIG_GLOBAL: process.env.FERROCODE_TEST_GIT_CONFIG || (process.platform === 'win32' ? 'NUL' : '/dev/null'),
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_AUTHOR_NAME: 'Test User',
@@ -63,6 +63,7 @@ const ENV = {
 
 function git(args, options = {}) {
   return execFileSync('git', args, {
+    cwd: REPO,
     env: { ...ENV, ...(options.env || {}) },
     input: options.input,
     maxBuffer: 256 * 1024 * 1024,
@@ -113,7 +114,9 @@ function serveGit(req, res, body, url) {
   if (url.pathname.endsWith('/git-receive-pack')) gitRequests.pushes += 1;
   const env = {
     ...ENV,
-    GIT_PROJECT_ROOT: path.dirname(REPO),
+    // Run beside the bare fixture. Keep drive letters and backslashes
+    // out of Git's CGI path and never run inside the source checkout.
+    GIT_PROJECT_ROOT: '.',
     GIT_HTTP_EXPORT_ALL: '1',
     PATH_INFO: `/${path.basename(REPO)}${url.pathname.slice('/demo/site.git'.length)}`,
     REQUEST_METHOD: req.method,
@@ -127,7 +130,9 @@ function serveGit(req, res, body, url) {
     ...(req.headers['git-protocol'] ? { GIT_PROTOCOL: req.headers['git-protocol'] } : {}),
   };
   delete env.GIT_DIR;
-  const output = execFileSync('git', ['http-backend'], { env, input: body, maxBuffer: 1024 * 1024 * 1024 });
+  const output = execFileSync('git', ['http-backend'], {
+    cwd: path.dirname(REPO), env, input: body, maxBuffer: 1024 * 1024 * 1024,
+  });
   // CGI: headers, a blank line, then the body.
   let split = output.indexOf('\r\n\r\n');
   let gap = 4;
@@ -135,6 +140,7 @@ function serveGit(req, res, body, url) {
     split = output.indexOf('\n\n');
     gap = 2;
   }
+  if (split < 0) throw new Error('Git HTTP backend did not emit CGI headers');
   const headers = {};
   let status = 200;
   for (const line of output.slice(0, split).toString('latin1').split(/\r?\n/)) {
@@ -145,6 +151,7 @@ function serveGit(req, res, body, url) {
     if (name.toLowerCase() === 'status') status = parseInt(value, 10);
     else headers[name] = value;
   }
+  gitRequests.lastStatus = status;
   res.writeHead(status, headers);
   res.end(output.slice(split + gap));
 }
@@ -341,6 +348,8 @@ http
       try {
         handle(req, res, Buffer.concat(chunks));
       } catch (error) {
+        gitRequests.lastError = { method: req.method, code: error.code, exit: error.status };
+        gitRequests.lastStatus = 500;
         send(res, 500, { message: String(error.message || error) });
       }
     });

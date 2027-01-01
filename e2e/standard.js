@@ -104,7 +104,13 @@ async function until(what, probe, timeout = 30000) {
   const helper = spawn(
     HELPER,
     ['serve', '--port', String(helperPort), '--cache-dir', path.join(root, 'cache'), '--data-dir', path.join(root, 'data'), '--log-level', 'debug', ...ALLOW_PAGE],
-    { env: { ...process.env, FERROCODE_STANDARD_FOLDERS: '1', SHELL: '/bin/sh' }, stdio: ['pipe', 'pipe', helperLog] },
+    {
+      env: {
+        ...process.env, FERROCODE_STANDARD_FOLDERS: '1',
+        ...(process.platform === 'win32' ? {} : { SHELL: '/bin/sh' }),
+      },
+      stdio: ['pipe', 'pipe', helperLog],
+    },
   );
   const API = `http://127.0.0.1:${apiPort}`;
   const pairBrowser = require('./pair')(helper, APP, helperPort);
@@ -166,6 +172,11 @@ async function until(what, probe, timeout = 30000) {
     return `${shown.slice(0, end).trim()}\n[exit ${/done-\d+:(\d+)/.exec(shown.slice(end))[1]}]`;
   };
 
+  const logText = () => fs.readFileSync(path.join(OUT, 'standard-helper.log'), 'utf8');
+  const redact = value => String(value)
+    .replaceAll(Buffer.from('x-access-token:' + TOKEN).toString('base64'), '[redacted]')
+    .replaceAll(TOKEN, '[redacted]');
+
   const openRepo = async (tab, name, welcome = false) => {
     await tab.click(welcome ? '.welcome .btn-primary' : '.titlebar button');
     await tab.waitForSelector('.dialog');
@@ -179,11 +190,27 @@ async function until(what, probe, timeout = 30000) {
       await inputs[3].type(API);
     }
     await tab.click('.dialog .btn-primary');
-    await tab.waitForFunction(
-      (name) => document.querySelector('.titlebar-title')?.textContent.includes(`demo/${name} `) &&
-        document.querySelector('.statusbar')?.textContent.includes('Terminal: ready'),
-      { timeout: 30000 }, name,
-    );
+    try {
+      await tab.waitForFunction(name => {
+        const error = document.querySelector('.dialog .notice-error')?.textContent;
+        if (error) throw new Error(error);
+        const status = document.querySelector('.statusbar')?.textContent || '';
+        if (status.includes('Terminal: project unavailable')) throw new Error('Helper refused checkout');
+        return document.querySelector('.titlebar-title')?.textContent.includes(`demo/${name} `) &&
+          status.includes('Terminal: ready');
+      }, { timeout: 30000 }, name);
+    } catch (error) {
+      const ui = await tab.evaluate(() => ({
+        title: document.querySelector('.titlebar-title')?.textContent,
+        terminal: document.querySelector('.statusbar [title="Toggle the terminal"]')?.textContent,
+        error: document.querySelector('.dialog .notice-error, .toast-error .toast-text')?.textContent,
+      })).catch(() => 'page unavailable');
+      const git = await fetch(API + '/__test/git', { signal: AbortSignal.timeout(2500) })
+        .then(r => r.json()).catch(() => 'test Git server unavailable');
+      const helperError = logText().split(/\r?\n/).filter(line => line.includes('could not open the repository')).at(-1);
+      throw new Error(redact(`Opening demo/${name} failed (${error.message}) ` +
+        JSON.stringify({ ui, git, helperError })));
+    }
   };
 
   let failed = null;
@@ -202,7 +229,6 @@ async function until(what, probe, timeout = 30000) {
     check('the helper fetched from the private repository with the token', gitHttp.served > 0, JSON.stringify(gitHttp));
 
     // ---- 2. the folder is a plain Git working directory --------------------------
-    const logText = () => fs.readFileSync(path.join(OUT, 'standard-helper.log'), 'utf8');
     check(
       'the repository is a Git working directory with every file (not a mount)',
       logText().includes('a Git working directory with every file') && !logText().includes('could not mount the on-demand folder'),

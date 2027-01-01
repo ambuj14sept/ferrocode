@@ -393,3 +393,12 @@ At `f1d2652`, 23 of 27 jobs passed. All native and helper jobs, the web build, s
 - All three Windows browser jobs stopped at `git init` before pairing. Git rejected the Windows device path supplied by Node. In `e2e/standard.js` and `e2e/git_github.js`, the seed repository and test HTTP remote now use the same empty global configuration file inside the temporary test directory.
 
 The revised serve suite compiled. A temporary in-memory WebSocket replay reproduced the zero-build assertion on the pushed test and passed with the local change. Five in-process helper tests and nine Node tests passed. A local smoke test exercised the seed, clone and authenticated Git backend for both repository names with isolated configuration. It used the Mac's Git binary. A new push is needed to verify the live macOS mount suite and Windows browser sessions on GitHub.
+
+## Follow-up to [Actions run 53131012446](https://github.com/ambuj14sept/ferrocode/actions/runs/53131012446)
+
+Commit `e799dd8` passed 24 of 27 jobs, including all eight macOS serve tests and every Ubuntu and macOS browser job. Windows Chrome, Edge and Firefox launched the installed application twice, seeded Git and connected to the helper. Each then timed out waiting for the first repository to open. The logs lacked the editor and helper errors, so the cause remains unconfirmed.
+
+- `e2e/git_github.js` runs Git in the disposable bare repository and the HTTP backend in its parent, using relative Git paths. It reports the HTTP status and failed command exit code.
+- `e2e/standard.js` no longer sets a Unix shell on Windows. Opening a repository now reports dialog, helper and Git status on failure and redacts the fixture token.
+
+Local checks passed both script syntax checks and nine Node tests. Temporary local probes exercised authenticated Git requests, pack transfer and checkout for both fixture names using macOS Git, plus simulated UI errors and redaction. Push a new commit to confirm the Windows checkout and two-profile tests on hosted runners.
