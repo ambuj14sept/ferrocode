@@ -62,7 +62,11 @@ async function until(what, probe, timeout = 30000) {
   fs.mkdirSync(OUT, { recursive: true });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ferrocode-e2e-'));
   const bare = path.join(root, 'site.git');
-  const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
+  // Git for Windows rejects Node's device path for os.devNull. Keep the
+  // seed and the HTTP remote on one empty config outside the repository.
+  const config = path.join(root, 'empty.gitconfig');
+  fs.writeFileSync(config, '', { flag: 'wx' });
+  const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1' };
   const git = (dir, ...args) =>
     execFileSync('git', ['-c', 'user.name=Seed', '-c', 'user.email=seed@example.com', ...args], {
       cwd: dir,
@@ -90,7 +94,10 @@ async function until(what, probe, timeout = 30000) {
   const helperPort = await freePort();
   const TOKEN = 'test-token-123';
   const api = spawn(process.execPath, [path.join(__dirname, 'git_github.js')], {
-    env: { ...process.env, PORT: String(apiPort), GIT_REPO: bare, GIT_TOKEN: TOKEN },
+    env: {
+      ...process.env, PORT: String(apiPort), GIT_REPO: bare, GIT_TOKEN: TOKEN,
+      FERROCODE_TEST_GIT_CONFIG: config,
+    },
     stdio: 'ignore',
   });
   const helperLog = fs.openSync(path.join(OUT, 'standard-helper.log'), 'w');

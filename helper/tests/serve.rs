@@ -280,6 +280,16 @@ impl Editor {
         }
     }
 
+    // Read exactly the next snapshot, including an empty one. The helper
+    // sends one on attachment, on a change and in reply to ArtifactsList.
+    async fn builds(&mut self, what: &str) -> Vec<Artifact> {
+        self.wait_for(what, |message, _| match message {
+            ServerMsg::Artifacts { items } => Some(items.clone()),
+            _ => None,
+        })
+        .await
+    }
+
     /// Opens the repository the way the editor does and returns the folder
     /// and the commit the helper says it shows.
     async fn open(
@@ -485,6 +495,7 @@ async fn the_editor_drives_a_folder_a_terminal_git_and_builds() {
         folder.canonicalize().unwrap()
     );
     assert_eq!(opened.1, first);
+    assert!(editor.builds("initial builds").await.is_empty());
 
     // ---- editor → folder ----------------------------------------------------------------
     editor
@@ -616,15 +627,10 @@ async fn the_editor_drives_a_folder_a_terminal_git_and_builds() {
         .run("printf '#!/bin/sh\\necho built\\n' > \"$CARGO_TARGET_DIR/tool\" && ferro store \"$CARGO_TARGET_DIR/tool\"")
         .await;
     assert!(out.contains("stored tool (script, 21 bytes)"), "{out}");
-    let builds: Vec<Artifact> = {
-        editor.send(ClientMsg::ArtifactsList).await;
-        editor
-            .wait_for("the list of builds", |message, _| match message {
-                ServerMsg::Artifacts { items } if !items.is_empty() => Some(items.clone()),
-                _ => None,
-            })
-            .await
-    };
+    let stored = editor.builds("the stored build notification").await;
+    editor.send(ClientMsg::ArtifactsList).await;
+    let builds = editor.builds("the list of builds").await;
+    assert_eq!(builds, stored);
     assert_eq!(builds.len(), 1);
     let build = &builds[0];
     assert_eq!(
@@ -659,11 +665,7 @@ async fn the_editor_drives_a_folder_a_terminal_git_and_builds() {
             id: build.id.clone(),
         })
         .await;
-    editor
-        .wait_for("the build to go", |message, _| {
-            matches!(message, ServerMsg::Artifacts { items } if items.is_empty()).then_some(())
-        })
-        .await;
+    assert!(editor.builds("the build to go").await.is_empty());
 
     // ---- the page is reloaded: the shell is still there ----------------------------------------------
     editor.run("KEPT=still-here").await;
@@ -1271,6 +1273,11 @@ async fn builds_reach_only_the_editors_of_the_repository_they_came_from() {
         .open_repo("someone", "other", "main", &other, &other_head, vec![], false)
         .await;
 
+    // Both snapshots arrived before Opened. Consume them before making
+    // the build so neither can satisfy a later explicit list request.
+    assert!(first.builds("initial site builds").await.is_empty());
+    assert!(second.builds("initial other builds").await.is_empty());
+
     // A build made in the first repository's terminal.
     first.open_terminal(1).await;
     first
@@ -1282,12 +1289,9 @@ async fn builds_reach_only_the_editors_of_the_repository_they_came_from() {
         .run("printf '#!/bin/sh\\necho built\\n' > \"$CARGO_TARGET_DIR/tool\" && ferro store \"$CARGO_TARGET_DIR/tool\"")
         .await;
     assert!(out.contains("stored tool (script,"), "{out}");
-    let id = first
-        .wait_for("the build to be listed", |message, _| match message {
-            ServerMsg::Artifacts { items } if items.len() == 1 => Some(items[0].id.clone()),
-            _ => None,
-        })
-        .await;
+    let stored = first.builds("the stored build notification").await;
+    assert_eq!(stored.len(), 1);
+    let id = stored[0].id.clone();
 
     // The other repository's editor hears nothing of it.
     let overheard = second.quiet_for(Duration::from_millis(800)).await;
@@ -1298,13 +1302,10 @@ async fn builds_reach_only_the_editors_of_the_repository_they_came_from() {
 
     // Its own list does not contain the build.
     second.send(ClientMsg::ArtifactsList).await;
-    let listed = second
-        .wait_for("its list of builds", |message, _| match message {
-            ServerMsg::Artifacts { items } => Some(items.is_empty()),
-            _ => None,
-        })
-        .await;
-    assert!(listed, "another repository's builds are not listed");
+    assert!(
+        second.builds("its list of builds").await.is_empty(),
+        "another repository's builds are not listed"
+    );
 
     // It may not delete the build…
     second.send(ClientMsg::ArtifactDelete { id: id.clone() }).await;
@@ -1329,11 +1330,9 @@ async fn builds_reach_only_the_editors_of_the_repository_they_came_from() {
     // For the editor of the repository it came from, the build is still
     // there.
     first.send(ClientMsg::ArtifactsList).await;
-    let count = first
-        .wait_for("the first editor's list", |message, _| match message {
-            ServerMsg::Artifacts { items } => Some(items.len()),
-            _ => None,
-        })
-        .await;
-    assert_eq!(count, 1, "the build is still listed for its own repository");
+    assert_eq!(
+        first.builds("the first editor's list").await,
+        stored,
+        "the original build is still listed for its own repository"
+    );
 }

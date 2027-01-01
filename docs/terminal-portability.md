@@ -384,3 +384,12 @@ At `910c79e`, 19 of 27 jobs passed. All six packages built and the Windows helpe
 - For the three Firefox failures, background Git status checks now avoid optional index locks, model refreshes preserve terminal focus, and the helper sends a dedicated WebSocket close code to the revoked browser. The two-profile test checks that the other browser stays connected.
 
 Local verification passed 56 core, 61 helper, 8 native, 1 desktop and 9 JavaScript tests. The release web build, WASM check, browser script syntax checks and native test compilation for Windows and Linux passed. The approval and serve test binaries compiled. This environment blocks local sockets, so the 15 socket-dependent tests and live browser runs still need hosted verification.
+
+## Follow-up to [Actions run 53127888553](https://github.com/ambuj14sept/ferrocode/actions/runs/53127888553)
+
+At `f1d2652`, 23 of 27 jobs passed. All native and helper jobs, the web build, six installers and the ten Ubuntu and macOS browser jobs passed. Windows now passes Ctrl+C recovery and all three Windows jobs launched the installed app twice with one helper.
+
+- The macOS serve suite passed seven of eight tests. The build-isolation test read the empty list queued when the editor first attached. In `helper/tests/serve.rs`, both build tests now consume the initial snapshot, the store notification and the explicit list response in order. They compare the complete record and still check access refusals and deletion.
+- All three Windows browser jobs stopped at `git init` before pairing. Git rejected the Windows device path supplied by Node. In `e2e/standard.js` and `e2e/git_github.js`, the seed repository and test HTTP remote now use the same empty global configuration file inside the temporary test directory.
+
+The revised serve suite compiled. A temporary in-memory WebSocket replay reproduced the zero-build assertion on the pushed test and passed with the local change. Five in-process helper tests and nine Node tests passed. A local smoke test exercised the seed, clone and authenticated Git backend for both repository names with isolated configuration. It used the Mac's Git binary. A new push is needed to verify the live macOS mount suite and Windows browser sessions on GitHub.
