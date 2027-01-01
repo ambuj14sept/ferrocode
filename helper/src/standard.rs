@@ -135,7 +135,10 @@ pub async fn open(
     let state_dir = metadata_dir(&folder, &params.data_dir)?;
 
     // Git must be there: without it no working directory can be made.
-    let found = Command::new("git")
+    let mut probe = Command::new("git");
+    gitstore::isolate(probe.as_std_mut());
+    log::debug!("checkout step: git --version");
+    let found = probe
         .arg("--version")
         .output()
         .await
@@ -586,7 +589,7 @@ async fn git(
     git_url: &str,
 ) -> Result<String, String> {
     let mut command = Command::new("git");
-    gitstore::isolate(&mut command);
+    gitstore::isolate(command.as_std_mut());
     command.arg("-C").arg(folder).args(args);
     if let Some(token) = token {
         if let Some((scheme, host)) = gitstore::http_origin(git_url) {
@@ -604,6 +607,10 @@ async fn git(
                     ),
                 );
         }
+    }
+    // Log only the operation. Arguments and environment can contain private data.
+    if OPEN_CLIENT.try_with(|_| ()).is_ok() {
+        log::debug!("checkout step: git {}", args.first().unwrap_or(&"unknown"));
     }
     // Cancel network waits without interrupting a checkout that is already
     // changing files. A fast-forward or switch in progress must finish.
@@ -725,12 +732,7 @@ fn fingerprint(state: &HeadState) -> String {
 /// removal and an addition, which is what it is on disk.)
 fn status_of(folder: &Path) -> HashMap<String, bool> {
     let mut command = std::process::Command::new("git");
-    for name in gitstore::INHERITED {
-        command.env_remove(name);
-    }
-    for (name, value) in gitstore::ISOLATION {
-        command.env(name, value);
-    }
+    gitstore::isolate(&mut command);
     // This watcher can run while the user is staging or committing.
     // Keep Git from opportunistically refreshing and locking their index.
     let output = command
@@ -922,7 +924,7 @@ impl RepoBackend for Standard {
             return Ok(HashSet::new());
         }
         let mut command = Command::new("git");
-        gitstore::isolate(&mut command);
+        gitstore::isolate(command.as_std_mut());
         command
             .arg("-C")
             .arg(&self.folder)

@@ -112,6 +112,7 @@ async function until(what, probe, timeout = 30000) {
       stdio: ['pipe', 'pipe', helperLog],
     },
   );
+  fs.closeSync(helperLog); // The child has its own copy.
   const API = `http://127.0.0.1:${apiPort}`;
   const pairBrowser = require('./pair')(helper, APP, helperPort);
   await until('the API to start', () => fetch(`${API}/repos/demo/site`).then((r) => r.ok, () => false));
@@ -207,9 +208,11 @@ async function until(what, probe, timeout = 30000) {
       })).catch(() => 'page unavailable');
       const git = await fetch(API + '/__test/git', { signal: AbortSignal.timeout(2500) })
         .then(r => r.json()).catch(() => 'test Git server unavailable');
-      const helperError = logText().split(/\r?\n/).filter(line => line.includes('could not open the repository')).at(-1);
+      const helperLines = logText().split(/\r?\n/);
+      const helperError = helperLines.filter(line => line.includes('could not open the repository')).at(-1);
+      const steps = helperLines.filter(line => line.includes('checkout step: git ')).slice(-5);
       throw new Error(redact(`Opening demo/${name} failed (${error.message}) ` +
-        JSON.stringify({ ui, git, helperError })));
+        JSON.stringify({ ui, git, helperError, steps })));
     }
   };
 
@@ -245,9 +248,14 @@ async function until(what, probe, timeout = 30000) {
     await require('./shared')({ browser, page, openRepo, pairBrowser, check, helper, trackErrors });
     if (process.platform === 'win32') {
       await page.click('.terminal-host .xterm');
-      await page.keyboard.type("git status --porcelain; echo ('project=' + (Test-Path Cargo.toml))\n");
-      await until('the project in PowerShell', async () => (await screen()).includes('project=True'));
-      check('PowerShell runs in the project folder',true);
+      // Neither the expected commit nor the success marker occurs in the echo.
+      await page.keyboard.type("git status --porcelain; if ($LASTEXITCODE -eq 0) { git rev-parse HEAD; echo ('project=' + (Test-Path Cargo.toml)) }");
+      await page.keyboard.press('Enter');
+      await until('Git and the project in PowerShell', async () => {
+        const shown = await screen();
+        return shown.includes(first) && shown.includes('project=True');
+      });
+      check('PowerShell runs Git at the expected commit in the project folder', true);
     } else {
     let out = await run('pwd && ls');
     check('the shell starts in the repository folder', out.includes('demo/site') && out.includes('Cargo.toml') && out.includes('src'), out);
@@ -333,19 +341,34 @@ async function until(what, probe, timeout = 30000) {
     check('no errors in the browser console', errors.length === 0, errors.slice(0, 3).join(' | '));
   } catch (error) {
     failed = error;
-    console.log(`FAIL  the run stopped: ${error.message}`);
+    console.log(`FAIL  the run stopped: ${redact(error.message)}`);
     await shot('s99-failure.png').catch(() => {});
-    console.log('---- terminal ----\n' + (await screen()));
+    console.log('---- terminal ----\n' + redact(await screen()));
   } finally {
     fs.writeFileSync(path.join(OUT, 'standard-console.log'), consoleLines.join('\n'));
-    await browser.close();
-    if (helper.exitCode === null && !helper.signalCode) {
-      const done = new Promise(resolve => helper.once('exit',resolve));
-      helper.kill('SIGTERM');
-      await done;
+    try {
+      await browser.close();
+    } finally {
+      // On Windows SIGTERM immediately terminates the helper. Ask it to
+      // drain its shells first, then wait for both children to release files.
+      await Promise.all([helper, api].map(async child => {
+        if (child.exitCode !== null || child.signalCode) return;
+        const done = new Promise(resolve => child.once('exit', resolve));
+        const fallback = setTimeout(() => child.kill('SIGKILL'), 15000);
+        try {
+          if (child === helper && child.stdin.writable) {
+            child.stdin.once('error', () => child.kill());
+            child.stdin.end('shutdown\n');
+          } else {
+            child.kill();
+          }
+          await done;
+        } finally {
+          clearTimeout(fallback);
+        }
+      }));
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
     }
-    api.kill();
-    fs.rmSync(root, { recursive: true, force: true });
   }
 
   const passed = results.filter((r) => r.ok).length;

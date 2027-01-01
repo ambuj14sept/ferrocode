@@ -131,7 +131,19 @@ pub const INHERITED: [&str; 8] = [
 ];
 
 /// Applies the isolation every git process of the helper runs under.
-pub fn isolate(command: &mut Command) {
+pub(crate) fn isolate(command: &mut std::process::Command) {
+    // Background Git must not attach a console or steal keyboard focus
+    // from the editor. User terminals still launch through the PTY.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    // The companion keeps stdin open for revoke and shutdown. Tokio's
+    // output() inherits it by default. Git must never share this pipe.
+    // Commands that need input set their own piped stdin after isolation.
+    command.stdin(Stdio::null());
     for name in INHERITED {
         command.env_remove(name);
     }
@@ -301,7 +313,7 @@ impl GitStore {
 
     fn command(&self) -> Command {
         let mut command = Command::new("git");
-        isolate(&mut command);
+        isolate(command.as_std_mut());
         command.current_dir(&self.dir).env("GIT_DIR", &self.dir);
         if let Some((setting, header)) = &self.auth {
             // Passed through the environment so the token is in neither the
@@ -334,12 +346,7 @@ impl GitStore {
     pub fn write_blob_blocking(&self, bytes: &[u8]) -> Result<String, String> {
         use std::io::Write;
         let mut command = std::process::Command::new("git");
-        for name in INHERITED {
-            command.env_remove(name);
-        }
-        for (name, value) in ISOLATION {
-            command.env(name, value);
-        }
+        isolate(&mut command);
         let mut child = command
             .current_dir(&self.dir)
             .env("GIT_DIR", &self.dir)
@@ -936,6 +943,20 @@ impl BlobReader {
 #[cfg(test)]
 mod tests {
     use super::{base64, http_origin, index_bytes, is_loopback, sha1, token_is_for, IndexEntry};
+
+    #[tokio::test]
+    async fn background_git_does_not_read_the_helpers_control_stream() {
+        // Supply a readable stream in place of the desktop companion's pipe.
+        // stripspace copies nonempty input, so any inherited bytes are visible.
+        let control =
+            std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+        let mut command = super::Command::new("git");
+        command.stdin(control);
+        super::isolate(command.as_std_mut());
+        let output = command.arg("stripspace").output().await.unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty(), "Git consumed helper input");
+    }
 
     #[test]
     fn index_has_git_layout() {

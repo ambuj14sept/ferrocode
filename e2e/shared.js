@@ -3,13 +3,21 @@
 module.exports = async function shared({ browser, page, openRepo, pairBrowser, check, helper, trackErrors }) {
   const windows = process.platform === 'win32';
   const toggle = '.statusbar [title="Toggle the terminal"]';
-  const live = async (tab, count, id) => {
-    await tab.waitForFunction((n, target) => {
-      const menu = document.querySelector('.terminal-select');
-      return menu?.value && (!target || menu.value === target) && menu.options.length === n + 1 &&
-        document.querySelector('.terminal-kill:enabled');
-    }, {timeout: 30000}, count, id);
-    return tab.$eval('.terminal-select', el => el.value);
+  const live = async (tab, count, id, previous) => {
+    // The list update and this tab's attachment can arrive separately.
+    const selected = await tab.waitForFunction((n, target, old) => {
+      const menu = document.querySelector('.terminal-select:enabled');
+      if (!menu?.value || menu.options.length !== n + 1 || menu.value === old) return false;
+      if (target && menu.value !== target) return false;
+      return document.querySelector('.terminal-kill:enabled') && menu.value;
+    }, { timeout: 30000 }, count, id, previous);
+    return selected.jsonValue();
+  };
+  const newShellReady = async tab => {
+    // A live ConPTY can still be starting the interactive PowerShell prompt.
+    if (windows) await tab.waitForFunction(() =>
+      document.querySelector('.terminal-host .xterm-rows')?.textContent.trimEnd().endsWith('>'),
+      { timeout: 30000 });
   };
   const has = (tab, marker) => tab.waitForFunction(text =>
     document.querySelector('.terminal-host .xterm-rows')?.textContent.includes(text),
@@ -21,6 +29,7 @@ module.exports = async function shared({ browser, page, openRepo, pairBrowser, c
     await tab.keyboard.press('Enter');
   };
   const first = await live(page, 1);
+  await newShellReady(page);
   await type(page, windows ? "$env:FERRO_SLOT='one'; echo ('first-' + (7*6))" : 'FERRO_SLOT=one; echo first-$((7*6))');
   await has(page, 'first-42');
   const profile = await browser.createBrowserContext();
@@ -33,7 +42,8 @@ module.exports = async function shared({ browser, page, openRepo, pairBrowser, c
   await live(secondPage, 1, first);
   await page.bringToFront();
   await page.click('.terminal-new');
-  const second = await live(page, 2);
+  const second = await live(page, 2, undefined, first);
+  await newShellReady(page);
   await live(secondPage, 2, first);
   check('paired browsers keep independent selections', second !== first);
   await type(page, windows ? "echo ('second=[' + $env:FERRO_SLOT + ']'); $env:FERRO_SLOT='two'" :
@@ -41,7 +51,8 @@ module.exports = async function shared({ browser, page, openRepo, pairBrowser, c
   await has(page,'second=[]');
   await openRepo(page,'splitproxy');
   await live(page, 1);
-  await type(page, windows ? "echo ('folder=' + (Get-Location).Path + ' slot=[' + $env:FERRO_SLOT + ']')" :
+  await newShellReady(page);
+  await type(page, windows ? "echo ('folder=' + (Split-Path -Leaf (Get-Location).Path) + ' slot=[' + $env:FERRO_SLOT + ']')" :
     'echo "folder=$(pwd) slot=[$FERRO_SLOT]"');
   await has(page,'splitproxy slot=[]');
   await live(secondPage, 2, first);
@@ -53,8 +64,9 @@ module.exports = async function shared({ browser, page, openRepo, pairBrowser, c
   await type(page, windows ? "echo ('joined-' + $env:FERRO_SLOT)" : 'echo "joined-$FERRO_SLOT"');
   await has(secondPage,'joined-two');
   check('joining a shell shares live output',true);
-  await type(page, windows ? 'Start-Sleep -Seconds 30' : 'sleep 30');
-  await new Promise(resolve => setTimeout(resolve,700));
+  await type(page, windows ? "echo ('busy-' + (6*7)); Start-Sleep -Seconds 30" :
+    "sh -c 'echo busy-$((6*7)); exec sleep 30'");
+  await has(page, 'busy-42');
   const dialog = new Promise(resolve => page.once('dialog', async d => {await d.dismiss();resolve();}));
   // The caller uses a single named auto-accept handler for folder approvals.
   page.off('dialog',page.acceptPrompt);

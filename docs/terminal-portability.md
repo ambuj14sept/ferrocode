@@ -402,3 +402,17 @@ Commit `e799dd8` passed 24 of 27 jobs, including all eight macOS serve tests and
 - `e2e/standard.js` no longer sets a Unix shell on Windows. Opening a repository now reports dialog, helper and Git status on failure and redacts the fixture token.
 
 Local checks passed both script syntax checks and nine Node tests. Temporary local probes exercised authenticated Git requests, pack transfer and checkout for both fixture names using macOS Git, plus simulated UI errors and redaction. Push a new commit to confirm the Windows checkout and two-profile tests on hosted runners.
+
+## Follow-up to [Actions run 53133535808](https://github.com/ambuj14sept/ferrocode/actions/runs/53133535808)
+
+Commit `bf6d52b` passed 24 of 27 jobs. The three Windows browsers paired, displayed `demo/site — main` and remained at `Terminal: preparing project…` for 30 seconds. The test Git server received zero Git requests. The logs do not identify the blocked operation.
+
+- `helper/src/gitstore.rs` gives background Git processes closed standard input by default. Commands that explicitly send data to Git still use a dedicated pipe. `helper/src/standard.rs` applies the same isolation to the Git version probe. Background Git runs without a console on Windows, including status checks. Interactive terminals keep their own input.
+- `helper/tests/approval.rs` opens a disposable repository in the real helper while its control pipe stays open. It checks the file and commit, sends a revocation through that pipe and expects WebSocket close code 4001.
+- `e2e/shared.js` waits for the selected terminal to change, a PowerShell prompt in each new Windows shell and output from the busy command before testing cancellation. `e2e/standard.js` checks the actual commit and project file in PowerShell, reports the last five Git operations on checkout failure and waits for test processes to exit before removing temporary files.
+
+A temporary harness used in-memory WebSockets and rejected noninteractive Git processes that inherited an input pipe. The version probe in `bf6d52b` failed that check. All four trials with the fix completed checkout and revocation while the control pipe remained open. The five in-process helper tests also passed three consecutive focused runs.
+
+Local verification passed 62 helper, 56 core, 8 native, 1 desktop and 9 JavaScript tests, plus the WASM check and release web build. Separate local probes covered authenticated fixture downloads and checkout, simulated browser state transitions, redaction and test process cleanup. Cargo checked helper and native tests for Windows MSVC and Linux x86-64 using freestanding Clang for the C dependency. Both helper binary checks passed with warnings. These were compile checks only.
+
+The sandbox denied loopback binding and Chrome closed during startup. The process and mount suites compiled. The 15 socket-dependent tests and live browsers still require a hosted run. Confirm that all three Windows jobs reach the PowerShell commit check in the next run.
