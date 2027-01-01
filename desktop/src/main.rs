@@ -44,13 +44,27 @@ fn snapshot(app: tauri::AppHandle) -> Snapshot {
     app.state::<Sidecar>().lock().unwrap().snapshot.clone()
 }
 
+// The Windows URL handler can represent the empty path as a single
+// root slash. Match the entire argument before parsing or normalizing it.
+fn open_action(value: &str, windows: bool) -> bool {
+    value == "ferrocode://open" || (windows && value == "ferrocode://open/")
+}
+
 fn valid_links(urls: &[tauri::Url]) -> bool {
-    matches!(urls,[url] if url.as_str()=="ferrocode://open")
+    matches!(urls, [url] if open_action(url.as_str(), cfg!(windows)))
+}
+
+fn valid_args(args: &[String], windows: bool) -> bool {
+    match args {
+        [] => true,
+        [arg] => arg == "--hidden" || open_action(arg, windows),
+        _ => false,
+    }
 }
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if !args.is_empty() && args != ["--hidden"] && args != ["ferrocode://open"] {
+    if !valid_args(&args, cfg!(windows)) {
         // Let an invoking launcher distinguish a rejected URI from a
         // successful hand-off to an already running instance.
         std::process::exit(2);
@@ -346,14 +360,30 @@ mod tests {
         let valid = tauri::Url::parse("ferrocode://open").unwrap();
         assert!(super::valid_links(std::slice::from_ref(&valid)));
         assert!(!super::valid_links(&[valid.clone(), valid]));
+        let root = tauri::Url::parse("ferrocode://open/").unwrap();
+        assert_eq!(super::valid_links(&[root]), cfg!(windows));
+        assert!(super::valid_args(&["ferrocode://open/".into()], true));
+        assert!(!super::valid_args(&["ferrocode://open/".into()], false));
         for s in [
-            "ferrocode://open/",
+            "ferrocode://open//",
+            "ferrocode://open/?token=x",
+            "ferrocode://open/#x",
             "ferrocode://open?token=x",
             "ferrocode://open#x",
             "ferrocode://open/command",
             "https://open",
         ] {
             assert!(!super::valid_links(&[tauri::Url::parse(s).unwrap()]));
+            assert!(!super::valid_args(&[s.into()], true));
+        }
+        for windows in [false, true] {
+            assert!(super::valid_args(&["ferrocode://open".into()], windows));
+            assert!(super::valid_args(&["--hidden".into()], windows));
+            assert!(!super::valid_args(&["ferrocode://open/..".into()], windows));
+            assert!(!super::valid_args(
+                &["ferrocode://open".into(), "--hidden".into()],
+                windows
+            ));
         }
     }
 }

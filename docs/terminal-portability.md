@@ -220,9 +220,9 @@ so the repository's default build is untouched.
 - The sidecar is started from native code with fixed arguments
   (`serve`), watched, and restarted on request. A port conflict shows
   as the helper's own bind error with a way to start it again.
-- `ferrocode://open` is registered by the bundle. Exactly that link is
-  accepted — it shows the window — and anything else in the scheme is
-  refused and logged (tried with `?token=…&cmd=…`: nothing happened).
+- The bundle registers `ferrocode://open` to show the window. Windows also
+  accepts `ferrocode://open/`. Both forms reject command paths, query
+  strings, fragments and extra launch arguments.
 - A second launch focuses the first: two launches leave one companion
   and one helper. However the companion leaves — its Quit button, Cmd+Q,
   a logout — the helper it started goes with it (verified: an
@@ -373,3 +373,14 @@ The push at `ee9cf1f` passed 13 jobs and failed 14. All six desktop packages bui
 Local verification passed 56 core, 59 helper, 8 native, 1 desktop and 7 JavaScript tests. The release web build, WASM check, native test compilation for Linux and Windows, workflow YAML and Bash checks passed. The revised lipo command verified both executables in existing Intel and Apple Silicon builds.
 
 The sandbox refused socket creation for five mount tests, eight serve tests, one approval test, one IPC test and the browser harness. Full helper cross-checks stopped in ring because Windows headers and the Linux cross-compiler were unavailable. Push a new commit to a test-enabled branch for the full matrix. Re-running the old run would test the old source.
+
+## Follow-up to [Actions run 53052784069](https://github.com/ambuj14sept/ferrocode/actions/runs/53052784069)
+
+At `910c79e`, 19 of 27 jobs passed. All six packages built and the Windows helper tests passed. Eight jobs still failed. The following changes need a fresh run.
+
+- The Windows terminal test waits for a loopback ping reply before Ctrl+C and for the shell prompt before typing again.
+- Three Windows browser jobs stopped at launcher exit code 2. The desktop app now accepts a single trailing slash on Windows. The logs did not show the rejected argument, so the next run must confirm whether this resolves startup.
+- The macOS serve test now recognizes the expected refusal when a repository tries to delete or publish another repository's build. An in-memory test checks that the original build survives.
+- For the three Firefox failures, background Git status checks now avoid optional index locks, model refreshes preserve terminal focus, and the helper sends a dedicated WebSocket close code to the revoked browser. The two-profile test checks that the other browser stays connected.
+
+Local verification passed 56 core, 61 helper, 8 native, 1 desktop and 9 JavaScript tests. The release web build, WASM check, browser script syntax checks and native test compilation for Windows and Linux passed. The approval and serve test binaries compiled. This environment blocks local sockets, so the 15 socket-dependent tests and live browser runs still need hosted verification.

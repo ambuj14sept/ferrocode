@@ -151,10 +151,10 @@ export async function ws_connect(port, protocol, onOpen, onMessage, onClose) {
         delivering = false;
       }
     };
-    ws.onclose = () => {
+    ws.onclose = event => {
       if (!active()) return;
       ws_close();
-      onClose(opened, 'offline');
+      onClose(opened, event?.code === 4001 ? 'revoked' : 'offline');
     };
   } catch (error) {
     if (active()) onClose(false, error.message || 'offline');

@@ -234,10 +234,12 @@ async fn approval_download_and_revocation_are_scoped_to_one_browser() {
             .download(&id, &outstanding)
             .await
             .starts_with("HTTP/1.1 401"));
-        assert!(a
-            .next()
-            .await
-            .is_none_or(|result| result.is_err() || result.unwrap().is_close()));
+        let closed = a.next().await.unwrap().unwrap();
+        let tokio_tungstenite::tungstenite::Message::Close(Some(frame)) = closed else {
+            panic!("revoking a live browser should send a close frame");
+        };
+        assert_eq!(u16::from(frame.code), 4001);
+        assert_eq!(frame.reason, "revoked");
         send(&mut b, json!({"type":"ping"})).await;
         assert_eq!(read(&mut b).await["type"], "pong");
     })
@@ -304,6 +306,51 @@ async fn open(ws: &mut Socket, request: &Value, shells: &[u64]) -> PathBuf {
     let opened = event(ws, "opened").await;
     assert_eq!(opened["head_sha"], request["head_sha"]);
     PathBuf::from(opened["folder"].as_str().unwrap())
+}
+
+// Exercise the same build isolation as the macOS mount suite on standard
+// folders, including the exact refusals returned over the wire.
+#[tokio::test]
+async fn switching_repositories_cannot_delete_or_publish_the_previous_build() {
+    let mut f = Fixture::new();
+    let orbity = project(&f, "orbity");
+    let split = project(&f, "splitproxy");
+    let (_, ticket) = f.pair().await;
+    let mut editor = f.editor(&ticket).await;
+    open(&mut editor, &orbity, &[]).await;
+    let store = &f.app.artifacts;
+    fs::create_dir_all(store.staging_dir()).unwrap();
+    let staged = store.staging_dir().join("tool");
+    fs::write(&staged, b"orbity build").unwrap();
+    let build = store
+        .register(
+            &staged,
+            "tool",
+            Origin {
+                repo: "demo/orbity".into(),
+                branch: "main".into(),
+                commit: orbity["head_sha"].as_str().unwrap().into(),
+                modified: false,
+            },
+        )
+        .unwrap();
+
+    open(&mut editor, &split, &[]).await;
+    send(&mut editor, json!({"type":"artifacts_list"})).await;
+    assert_eq!(event(&mut editor, "artifacts").await["items"], json!([]));
+    for (action, what) in [
+        ("artifact_delete", "deleting the build"),
+        ("artifact_publish", "publishing the build"),
+    ] {
+        send(&mut editor, json!({"type":action, "id":build.id})).await;
+        let denied = event(&mut editor, "failed").await;
+        assert_eq!(denied["what"], what);
+        assert_eq!(denied["error"], "no such build");
+    }
+    open(&mut editor, &orbity, &[]).await;
+    send(&mut editor, json!({"type":"artifacts_list"})).await;
+    let listed = event(&mut editor, "artifacts").await;
+    assert_eq!(listed["items"][0]["id"], build.id);
 }
 
 async fn show(ws: &mut Socket, id: u32, target: TermTarget) -> u64 {

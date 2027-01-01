@@ -263,15 +263,13 @@ impl Editor {
                 self.screen
                     .push_str(&String::from_utf8_lossy(&unbase64(data)));
             }
-            if let ServerMsg::Failed {
-                what: failed,
-                error,
-            } = &message
-            {
-                panic!("the helper reported a failure while {failed}: {error}");
-            }
+            // A refusal can itself be the expected response. Fail immediately
+            // on every error the current assertion did not explicitly match.
             if let Some(found) = wanted(&message, &self.screen) {
                 return found;
+            }
+            if let ServerMsg::Failed { what: failed, error } = &message {
+                panic!("the helper reported a failure while {failed}: {error}");
             }
             if !matches!(
                 message,
@@ -1312,7 +1310,8 @@ async fn builds_reach_only_the_editors_of_the_repository_they_came_from() {
     second.send(ClientMsg::ArtifactDelete { id: id.clone() }).await;
     second
         .wait_for("the deletion to be refused", |message, _| match message {
-            ServerMsg::Failed { what, .. } if what.contains("deleting") => Some(()),
+            ServerMsg::Failed { what, error }
+                if what == "deleting the build" && error == "no such build" => Some(()),
             _ => None,
         })
         .await;
@@ -1321,7 +1320,8 @@ async fn builds_reach_only_the_editors_of_the_repository_they_came_from() {
     second.send(ClientMsg::ArtifactPublish { id }).await;
     second
         .wait_for("the publishing to be refused", |message, _| match message {
-            ServerMsg::Failed { what, .. } if what.contains("publishing") => Some(()),
+            ServerMsg::Failed { what, error }
+                if what == "publishing the build" && error == "no such build" => Some(()),
             _ => None,
         })
         .await;

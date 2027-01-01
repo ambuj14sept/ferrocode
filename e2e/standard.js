@@ -263,8 +263,6 @@ async function until(what, probe, timeout = 30000) {
     check('git commit and git push work in the terminal', out.endsWith('[exit 0]'), out);
     gitHttp = await (await fetch(`${API}/__test/git`)).json();
     check('git in the terminal was refused without the token, then got it from the helper and pushed', gitHttp.refused > 0 && gitHttp.pushes > 0, JSON.stringify(gitHttp));
-    out = await run(`env | grep -c "${TOKEN}"; git config --list | grep -c "${TOKEN}"; grep -c "${TOKEN}" "$(git rev-parse --git-dir)/config"`);
-    check('the token is in neither the terminal environment nor any git setting', /^0\s*\n0\s*\n0\s*\n\[exit/.test(out), out);
     const second = originHead();
     check(
       'the push reached the repository with the folder identity',
@@ -275,6 +273,10 @@ async function until(what, probe, timeout = 30000) {
     await waitIdle();
     const changes = await text('.statusbar .status-button[title="Show Source Control"]');
     check('the editor follows to the pushed commit with nothing left to commit', changes === 'No changes', changes);
+    check('sync preserves terminal keyboard focus', await page.evaluate(() =>
+      !!document.activeElement?.closest('.terminal-host')));
+    out = await run(`env | grep -c "${TOKEN}"; git config --list | grep -c "${TOKEN}"; grep -c "${TOKEN}" "$(git rev-parse --git-dir)/config"`);
+    check('the token is in neither the terminal environment nor any git setting', /^0\s*\n0\s*\n0\s*\n\[exit/.test(out), out);
     await shot('s02-after-push.png');
 
     // ---- 6. reload: the shell and the working directory persist --------------------

@@ -678,7 +678,7 @@ impl GitStore {
     pub async fn is_dirty(&self, work_tree: &Path) -> bool {
         let mut command = self.in_folder(work_tree);
         command
-            .args(["status", "--porcelain", "--untracked-files=no"])
+            .args(["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"])
             .stdin(Stdio::null());
         match command.output().await {
             Ok(output) => !output.stdout.is_empty(),

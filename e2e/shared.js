@@ -80,8 +80,13 @@ module.exports = async function shared({ browser, page, openRepo, pairBrowser, c
   await has(page,'survived-one');
   const id = pairBrowser.devices.find(d => d.id.startsWith(request))?.id;
   if (!id) throw new Error('Missing paired profile');
+  await secondPage.bringToFront();
   helper.stdin.write('revoke ' + id + '\n');
-  await secondPage.waitForFunction(() => document.querySelector('.terminal-help').textContent.includes('no longer has access'));
+  await secondPage.waitForFunction(
+    () => document.querySelector('.terminal-help [role="alert"]')?.textContent.includes('no longer has access'),
+    { polling: 'mutation', timeout: 30000 },
+  );
+  await page.bringToFront();
   await live(page,1,first);
   check('revocation disconnects only the chosen browser',true);
   await profile.close();

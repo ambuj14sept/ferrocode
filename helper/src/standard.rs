@@ -509,7 +509,7 @@ pub(crate) async fn align(
     if changing
         && !git(
             folder,
-            &["status", "--porcelain", "--untracked-files=normal"],
+            &["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"],
             None,
             url,
         )
@@ -731,7 +731,10 @@ fn status_of(folder: &Path) -> HashMap<String, bool> {
     for (name, value) in gitstore::ISOLATION {
         command.env(name, value);
     }
+    // This watcher can run while the user is staging or committing.
+    // Keep Git from opportunistically refreshing and locking their index.
     let output = command
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(folder)
         .args([
@@ -951,7 +954,7 @@ impl RepoBackend for Standard {
     async fn is_dirty(&self) -> bool {
         git(
             &self.folder,
-            &["status", "--porcelain", "--untracked-files=no"],
+            &["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
             None,
             &self.git_url,
         )
@@ -1060,6 +1063,30 @@ mod portability {
         assert_eq!(result.unwrap_err(), "Project setup cancelled");
         assert!(check_client().is_ok());
     }
+    #[tokio::test]
+    async fn watcher_reports_new_files_without_refreshing_the_git_index() {
+        let root = std::env::temp_dir().join(ferrocode_native::random::hex::<16>().unwrap());
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"], None, "").await.unwrap();
+        let tracked = root.join("tracked");
+        std::fs::write(&tracked, b"tracked").unwrap();
+        git(&root, &["add", "tracked"], None, "").await.unwrap();
+        let index = root.join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+        // Same content but stale stat data, which a normal status can rewrite.
+        std::fs::File::options()
+            .write(true)
+            .open(&tracked)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        std::fs::write(root.join("new.txt"), b"new").unwrap();
+        let changes = status_of(&root);
+        assert_eq!(changes.get("new.txt"), Some(&false));
+        assert_eq!(std::fs::read(index).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn checks_case_and_unsupported_windows_names() {
         let tree = "100644 blob x\tSrc/a\0";

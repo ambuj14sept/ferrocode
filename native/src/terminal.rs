@@ -833,12 +833,27 @@ mod tests {
         wait_for_file(&dir.join("two.txt"), &format!("resized-{unique}")).await;
 
         // ---- Ctrl+C interrupts a child; the shell survives --------------
+        #[cfg(windows)]
+        {
+            // The command echo cannot contain this prompt verbatim.
+            let prompt = if shell.shell_name.eq_ignore_ascii_case("cmd.exe") {
+                "prompt ferro-ready-42$G"
+            } else {
+                "function prompt { 'ferro-ready-' + (6*7) + '> ' }"
+            };
+            type_line(&shell, prompt);
+            wait_for_text(&mut follower, "ferro-ready-42>").await;
+        }
         type_line(&shell, long_child());
         #[cfg(unix)]
         wait_until_busy(&shell).await;
         #[cfg(windows)]
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        wait_for_text(&mut follower, "TTL=").await;
         shell.input(b"\x03");
+        // Windows flushes pending console input on Ctrl+C. Wait for the
+        // shell to take input back from ping before typing the next command.
+        #[cfg(windows)]
+        wait_for_text(&mut follower, "ferro-ready-42>").await;
         type_line(&shell, &format!("echo interrupted-{unique} > three.txt"));
         wait_for_file(&dir.join("three.txt"), &format!("interrupted-{unique}")).await;
 
@@ -916,20 +931,20 @@ mod tests {
     /// Waits, with a bound, until the terminal shows `expected` somewhere
     /// in what it prints.
     async fn wait_for_text(follower: &mut Follower, expected: &str) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut seen = String::new();
         loop {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the terminal never showed {expected:?}"
-            );
-            let step = tokio::time::timeout(Duration::from_secs(10), follower.next())
+            let step = tokio::time::timeout_at(deadline, follower.next())
                 .await
-                .expect("the terminal says something");
+                .unwrap_or_else(|_| panic!("missing {expected:?} in terminal output {seen:?}"));
             seen.push_str(&text(&step));
             if seen.contains(expected) {
                 return;
             }
+            assert!(
+                step.ended.is_none(),
+                "shell exited before {expected:?}: {seen:?}"
+            );
         }
     }
 

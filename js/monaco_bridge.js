@@ -197,7 +197,9 @@ export function show_file(path) {
   const state = viewStates.get(path);
   if (state) editor.restoreViewState(state);
   currentPath = path;
-  editor.focus();
+  // A push can refresh this model while the next shell command is being
+  // typed. Only take focus if the terminal isn't receiving input.
+  if (!document.activeElement?.closest('.terminal-host')) editor.focus();
   return model.getLanguageId();
 }
 

@@ -1461,11 +1461,19 @@ async fn connection(app: Arc<App>, socket: WebSocket, mut lease: crate::pairing:
     });
 
     // Everything going to the editor passes through this one task.
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         loop {
             let message = tokio::select! {
                 biased;
-                _=writing.changed()=>break,
+                _ = writing.changed() => {
+                    // Tell an online browser why it lost access. Offline clients
+                    // still learn of revocation when they next request a ticket.
+                    let _ = sink.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: 4001,
+                        reason: "revoked".into(),
+                    }))).await;
+                    break;
+                }
                 message = direct_rx.recv() => match message {
                     Some(message) => {
                         // The attached repository's messages arrive this way;
@@ -1540,7 +1548,13 @@ async fn connection(app: Arc<App>, socket: WebSocket, mut lease: crate::pairing:
     connection.detach();
     drop(connection);
     reader.abort();
-    writer.abort();
+    // Give only the revoked connection a bounded chance to flush the close
+    // frame, after detaching it from all shell and repository events.
+    if lease.has_changed().is_ok()
+        || tokio::time::timeout(Duration::from_secs(1), &mut writer).await.is_err()
+    {
+        writer.abort();
+    }
 }
 
 impl Connection {

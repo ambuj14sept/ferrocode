@@ -110,6 +110,21 @@ test('modal events stay ordered and a disconnect discards old terminal messages'
   ]);
 });
 
+test('an explicit revocation stops retries while a network loss stays retryable', async () => {
+  version = 4;
+  refuse = false;
+  if (!credentials.has(7717)) assert.equal(await connect(), 'ready');
+  const closed = [];
+  for (const code of [1006, 4001]) {
+    await bridge.ws_connect(7717, 4, () => {}, () => {}, (opened, reason) => {
+      closed.push([opened, reason]);
+    });
+    liveSocket.onclose({code});
+    await Promise.resolve();
+  }
+  assert.deepEqual(closed, [[true, 'offline'], [true, 'revoked']]);
+});
+
 test('late abort of a released tab lock cannot call an old WASM callback', async () => {
   const source = readFileSync('js/tabs_bridge.js', 'utf8');
   const tabs = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
@@ -195,4 +210,42 @@ test('a local preview offers exact Mac ZIPs only on the two development origins'
     assert(!(await installerMenu(origin,invalid)).link);
   }
   assert(!(await installerMenu('https://editor.example',manifest)).link);
+});
+
+test('a background model refresh leaves keyboard input in the terminal', async () => {
+  const source = readFileSync('js/monaco_bridge.js', 'utf8');
+  const editor = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+  const idle = () => {};
+  let focused = 0;
+  const model = { getLanguageId: () => 'rust', onDidChangeContent: idle, dispose: idle };
+  const widget = {
+    focus: () => focused++, setModel: idle, getModel: () => model,
+    onDidChangeCursorPosition: idle, getModifiedEditor: () => widget,
+  };
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  try {
+    globalThis.document = { addEventListener: idle, activeElement: null };
+    globalThis.window = {
+      addEventListener: idle,
+      require: Object.assign((_, ready) => ready(), {config: idle}),
+      monaco: {
+        Uri: {from: value => value},
+        editor: { create: () => widget, createDiffEditor: () => widget,
+          getModel: () => null, createModel: () => model },
+      },
+    };
+    await editor.init({}, {}, idle, idle, idle);
+    editor.create_model('main.rs', 'old');
+    editor.show_file('main.rs');
+    assert.equal(focused, 1);
+    document.activeElement = { closest: selector => selector === '.terminal-host' };
+    editor.close_file('main.rs');
+    editor.create_model('main.rs', 'new');
+    assert.equal(editor.show_file('main.rs'), 'rust');
+    assert.equal(focused, 1);
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+  }
 });
