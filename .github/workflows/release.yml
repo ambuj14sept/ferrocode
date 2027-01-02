@@ -79,11 +79,8 @@ jobs:
           set -eu
           : "${APPLE_SIGNING_IDENTITY:?}" "${APPLE_CERTIFICATE:?}" "${APPLE_ID:?}" "${APPLE_TEAM_ID:?}" "${APPLE_PASSWORD:?}"
           npx --no-install tauri build --ci --target "$TARGET" --bundles dmg
-          app="target/$TARGET/release/bundle/macos/Ferrocode.app"
-          codesign --verify --deep --strict "$app"
-          spctl -a -t exec -vv "$app"
-          xcrun stapler validate "$app"
           cp target/"$TARGET"/release/bundle/dmg/*.dmg "../$ASSET"
+          bash ../scripts/verify-macos-dmg.sh stable "$TARGET" "../$ASSET"
           xcrun notarytool submit "../$ASSET" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_PASSWORD" --wait
           xcrun stapler staple "../$ASSET"
           xcrun stapler validate "../$ASSET"

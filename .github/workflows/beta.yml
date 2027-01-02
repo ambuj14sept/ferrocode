@@ -90,10 +90,7 @@ jobs:
           test -s "../$ASSET"
           case "$RUNNER_OS" in
             macOS)
-              app="$root/macos/Ferrocode.app"
-              test -x "$app/Contents/MacOS/ferrocoded"
-              codesign --verify --deep --strict "$app"
-              hdiutil verify "../$ASSET"
+              bash ../scripts/verify-macos-dmg.sh beta "$TARGET" "../$ASSET"
               ;;
             Linux)
               test "$(dpkg-deb --field "../$ASSET" Architecture)" = amd64

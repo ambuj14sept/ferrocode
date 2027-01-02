@@ -206,8 +206,18 @@ jobs:
       - run: node build-sidecar.js
         working-directory: desktop
       - run: cargo test --locked --manifest-path desktop/Cargo.toml
-      - run: npx --no-install tauri build --ci --bundles ${{ matrix.bundle }}
+      - if: runner.os != 'macOS'
+        run: npx --no-install tauri build --ci --bundles ${{ matrix.bundle }}
         working-directory: desktop
+      - name: Build and verify the Mac beta disk image
+        if: runner.os == 'macOS'
+        working-directory: desktop
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+        run: |
+          set -euo pipefail
+          npx --no-install tauri build --ci --bundles dmg
+          bash ../scripts/verify-macos-dmg.sh beta "$(uname -m)" target/release/bundle/dmg/*.dmg
       # actions/upload-artifact, v4.6.2
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

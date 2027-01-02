@@ -428,3 +428,11 @@ Both editor variants compiled locally with Trunk. The 10 JavaScript tests passed
 The [terminal beta](releases.md#publish-the-terminal-beta-on-render) reuses the full editor from a green main push, builds the six helpers with an exact public origin and signs the editor archive and installer checksums with a separate Ed25519 project key. Beta publishing requires an owner-reviewed GitHub prerelease. The stable installer workflow retains its platform certificate requirements.
 
 Local checks passed 14 JavaScript tests. A simulated workflow verified all ten release files and rejected a stale tag and failed packaging. The full editor compiled with local stand-ins for npm assets. An isolated Intel Mac build compiled the helper with a test HTTPS origin and the desktop executable. Tauri's file watcher could not start here. A local app assembled with the rebuilt executables passed ad hoc signature and URL scheme checks. Fresh DMGs, the Windows installer, Ubuntu packages, Chrome startup, live deployment and downloaded installer acceptance still need hosted or device verification. No release or deployment was created.
+
+## Follow-up to [beta run 53237553838](https://github.com/ambuj14sept/ferrocode/actions/runs/53237553838)
+
+On `db85736`, the source job, Windows and three Ubuntu packages passed. Intel macOS produced the DMG and Tauri removed the temporary app before the workflow checked it. The Apple Silicon job was cancelled. The draft job was skipped.
+
+Beta and stable packaging now check the app inside the read-only disk image, including executable permissions, architectures, URL scheme and signature. The stable path also checks Gatekeeper and the stapled ticket. Both Mac desktop jobs run the beta check during ordinary CI.
+
+The two existing local DMGs passed checksum verification. Local disk mounting failed with “Device not configured”, so the verification tests used signed preview apps with simulated mounts. Both architectures passed. A missing helper, modified binary and wrong architecture were rejected. All 14 JavaScript tests passed. Real mounts and new packages still require the next hosted run.
