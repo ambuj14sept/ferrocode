@@ -1,5 +1,97 @@
 # Ferrocode desktop and release guide
 
+## Publish the terminal beta on Render
+
+Use this path to ship the full editor with Terminal, Builds and downloadable helpers. The beta uses a free project key to sign release checksums. Windows installers lack a publisher signature. Mac apps use an [ad hoc signature](https://v2.tauri.app/distribute/sign/macos/) without Apple notarization. [Windows](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation) and [macOS](https://support.apple.com/en-us/102445) may warn or block installation. Keep security protections enabled. The browser editor still works if installation is blocked.
+
+### 1. Push and test
+
+Push your changes to `main` and wait for the [tests workflow](https://github.com/ambuj14sept/ferrocode/actions/workflows/ci.yml) to pass. It uploads the full editor as `editor-test`. Beta packaging reuses that artifact and builds new helpers that trust only your public origin. If the artifact has expired, rerun the push workflow for the same commit.
+
+### 2. Reserve the site address
+
+Create a [Render Static Site](https://dashboard.render.com/) in your account. Connect GitHub and select `ambuj14sept/ferrocode`.
+
+| Setting | Value |
+| --- | --- |
+| Branch | `main` |
+| Root directory | Leave blank |
+| Build command | `node scripts/beta.mjs render` |
+| Publish directory | `dist-beta` |
+| Auto-Deploy | **Off** |
+| Environment | `NODE_VERSION=22` and `SKIP_INSTALL_DEPS=true`. Leave `FERROCODE_BETA_ENABLED` unset for the first build. |
+
+[Creating a site starts a build](https://render.com/docs/static-sites). This one publishes a holding page. Confirm “Beta coming soon” and copy the HTTPS address without a trailing slash, for example `https://your-site.onrender.com`. Use that exact origin everywhere. Add a rewrite from `/*` to `/index.html` and a `Cache-Control` header of `no-cache` for `/index.html` and `/release.json`. Check that branch auto-deploys and automatic previews are off.
+
+### 3. Create the project key and configure accounts
+
+From the repository root, run this once on your Mac.
+
+```sh
+node scripts/create-beta-key.mjs
+```
+
+The script creates `~/.ferrocode-beta-keys/` with restricted permissions and refuses to replace an existing directory. Back up the keys securely. Copy complete PEM files including header and footer. Keep the private key and deploy hook out of chat, commits, public variables and Render build settings.
+
+| Where | Setting | Value |
+| --- | --- | --- |
+| [GitHub Actions repository variables](https://github.com/ambuj14sept/ferrocode/settings/variables/actions) | `FERROCODE_EDITOR_ORIGIN` | Exact public site origin |
+| Same repository variables | `BETA_PUBLIC_KEY` | Contents of `public.pem` |
+| [GitHub Environments](https://github.com/ambuj14sept/ferrocode/settings/environments) → create `beta-signing` → environment secret | `BETA_PRIVATE_KEY` | Contents of `private.pem`. Restrict the environment to branch `main`. |
+| GitHub Environments → create `beta-production` → environment secret | `RENDER_BETA_DEPLOY_HOOK` | Copy the Deploy Hook from the Render site settings. Restrict the environment to tags matching `beta-*`. |
+| Render → Environment | `FERROCODE_EDITOR_ORIGIN` | Same exact public site origin |
+| Render → Environment | `DISTRIBUTION_REPO` | `ambuj14sept/ferrocode` |
+| Render → Environment | `BETA_PUBLIC_KEY` | Same `public.pem` |
+| Render → Environment | `FERROCODE_BETA_ENABLED` | `1` |
+
+On macOS, `pbcopy < ~/.ferrocode-beta-keys/public.pem` copies the public key. Use `pbcopy < ~/.ferrocode-beta-keys/private.pem` only when ready to paste into the GitHub environment secret. Clear the clipboard afterward with `pbcopy < /dev/null`.
+
+Protect changes to `main`, workflows and beta tags. In Render choose [**Save only**](https://render.com/docs/configure-environment-variables) so the holding page stays live until publication. Render supplies `RENDER_GIT_COMMIT` automatically. No Apple or Windows credentials are used.
+
+### 4. Release each tested commit
+
+1. On GitHub, open [Prepare terminal beta](https://github.com/ambuj14sept/ferrocode/actions/workflows/beta.yml), choose **Run workflow** and select `main`. The workflow checks the exact commit's push tests and requires a public repository. It builds Apple Silicon and Intel DMGs, a Windows x64 EXE and Ubuntu x64 DEBs for 22.04, 24.04 and 26.04.
+2. Wait for all jobs to finish. Open [Releases](https://github.com/ambuj14sept/ferrocode/releases). Review the draft for the right commit and site. Expect 10 uploaded files, comprising six installers, the editor archive, a JSON manifest, `SHA256SUMS` and `SHA256SUMS.sig`. Leave the generated `beta-<first 12 commit characters>` tag and **Set as a pre-release** enabled. Publish it yourself. There is one beta per commit.
+3. Watch [Verified Render deployment](https://github.com/ambuj14sept/ferrocode/actions/workflows/deploy.yml) → **terminal-beta**. The [published release event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#release) triggers checks of the tag, successful packaging run, project signature and all release files. The workflow [deploys that commit](https://render.com/docs/deploy-hooks#deploying-a-specific-git-commit). Render verifies the signed editor before extraction. The workflow checks the live HTML and manifest. Ordinary pushes and drafts leave the site alone.
+4. Visit `/release.json` on the site and verify `channel` is `beta`, the SHA matches and there are six installers. Open **Terminal** in the editor. Select the correct installer, verify its SHA-256 against the release and install if permitted. Git must be available. Choose **Open Ferrocode Helper**, approve the browser prompt, compare the site and request ID in the desktop window, then enter the pairing code. A browser cannot silently install the app.
+5. Test two repositories, two terminals, a second paired browser and the trash button. Repeat the [device checklist](#clean-machine-acceptance-checklist) on real machines. Windows and macOS may block a downloaded beta even when the CI install passed. Never disable protections to run it.
+
+If a deployment fails, inspect the failing step and Render build log before retrying. Keep the previous verified release available for rollback. Use Render's rollback to restore its matching site, then check the live commit and helper compatibility. For a new website origin, rebuild the helpers on a new commit. The signed stable release and the optional browser-only build below use separate hooks and settings. Configure only one release path per site.
+
+## Launch the web editor on Render
+
+This optional release publishes the browser editor without Terminal, Builds, pairing or installer downloads. It needs no desktop signing certificates. Local development and the signed desktop release keep the helper. Use the owner's GitHub and Render accounts for these steps.
+
+### Set up once
+
+1. Push the changes to `main` and wait for the [tests workflow](https://github.com/ambuj14sept/ferrocode/actions/workflows/ci.yml) to pass on that exact commit. Copy its full SHA.
+2. In the [Render dashboard](https://dashboard.render.com/), choose **New → Static Site**. Connect GitHub and select `ambuj14sept/ferrocode`. Use these settings.
+
+   | Setting | Value |
+   | --- | --- |
+   | Branch | `main` |
+   | Root directory | Leave blank |
+   | Build command | `bash scripts/render-web.sh` |
+   | Publish directory | `dist-web` |
+   | Auto-Deploy | **Off** |
+   | Environment | Set `SKIP_INSTALL_DEPS=true`. Leave `FERROCODE_WEB_ENABLED` unset for now. |
+
+3. Choose **Deploy Static Site**. [Render starts an initial deploy](https://render.com/docs/static-sites). Confirm the public page says “The editor is coming soon.” Copy the exact HTTPS origin, for example `https://your-site.onrender.com`, without a trailing slash. Verify [Auto-Deploy is Off](https://render.com/docs/deploys#configuring-auto-deploys).
+4. In Render, add a **Rewrite** from `/*` to `/index.html` for editor routes. Set the `Cache-Control` header to `no-cache` for `/index.html` and `/release.json`. Complete site settings before enabling the editor.
+5. In [GitHub Actions settings](https://github.com/ambuj14sept/ferrocode/settings/variables/actions) under **Variables**, create the repository variable `FERROCODE_EDITOR_ORIGIN` with the public origin.
+6. In [GitHub Environments](https://github.com/ambuj14sept/ferrocode/settings/environments) create `web-production`. Restrict deployments to selected tags matching `web-v*`. Protect tag creation and review workflow changes. In Render's site settings copy the **Deploy Hook** directly into the GitHub **environment secret** `RENDER_WEB_DEPLOY_HOOK`. Anyone with this link can trigger a build. Keep it out of code, logs and chat.
+7. In Render → **Environment**, set `FERROCODE_WEB_ENABLED=1` and choose [**Save only**](https://render.com/docs/configure-environment-variables). This arms the next build. Leave `RENDER_GIT_COMMIT` to Render. Avoid manual deploys.
+
+### Publish and verify
+
+1. Go to [New release](https://github.com/ambuj14sept/ferrocode/releases/new). Create tag `web-v0.1.0` targeting the tested commit on `main`. Check that the branch still points to the tested SHA if selecting the branch. Leave **pre-release** unchecked and publish. Use a new tag such as `web-v0.1.1` for the next release.
+2. Check [Verified Render deployment](https://github.com/ambuj14sept/ferrocode/actions/workflows/deploy.yml) → **web-only**. It checks the tag and latest push CI result for the same SHA and [requests that commit from Render](https://render.com/docs/deploy-hooks#deploying-a-specific-git-commit). Ordinary pushes run tests only. A first build can take longer while installing Trunk. If verification times out, check Render's build log and live version before retrying.
+3. Visit `/release.json` on the site. Check that `mode` is `web-only`, `commit` is the tested SHA and `assets` is empty. Open a public repository in a private browser window, edit a file and verify Terminal and Builds are absent. To roll back, publish a fresh web tag targeting a previous known-good web commit with passing main CI.
+
+### Add desktop downloads later
+
+Use the [signed release setup](#configure-once-in-the-owners-accounts) when signing identities are ready. Before switching the same site, retire the web hook, change the Render build command and publish directory to the signed settings, and configure the separate production hook. Stable `vX.Y.Z` tags require signed installers. Never publish unsigned test installers as a web release.
+
 ## Try the local version
 
 1. Run the editor with `trunk serve` at `http://127.0.0.1:8080/`. The current test ZIPs accept this development site and `http://localhost:8080`. Use the same hostname when reconnecting.

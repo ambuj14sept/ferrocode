@@ -416,3 +416,15 @@ A temporary harness used in-memory WebSockets and rejected noninteractive Git pr
 Local verification passed 62 helper, 56 core, 8 native, 1 desktop and 9 JavaScript tests, plus the WASM check and release web build. Separate local probes covered authenticated fixture downloads and checkout, simulated browser state transitions, redaction and test process cleanup. Cargo checked helper and native tests for Windows MSVC and Linux x86-64 using freestanding Clang for the C dependency. Both helper binary checks passed with warnings. These were compile checks only.
 
 The sandbox denied loopback binding and Chrome closed during startup. The process and mount suites compiled. The 15 socket-dependent tests and live browsers still require a hosted run. Confirm that all three Windows jobs reach the PowerShell commit check in the next run.
+
+## Browser-only releases after the cross-platform CI pass
+
+[Run 53139028850](https://github.com/ambuj14sept/ferrocode/actions/runs/53139028850) passed all 27 jobs on `c0995a1`, including the macOS, Ubuntu and Windows browser matrix. This result predates the optional [web-only Render workflow](releases.md#launch-the-web-editor-on-render). The signed desktop release and clean-machine acceptance checks remain separate.
+
+Both editor variants compiled locally with Trunk. The 10 JavaScript tests passed. Simulated release checks rejected stale tags and commits, missing or failed CI results, desktop tags and prereleases. The initial holding page and commit-stamped web package passed an offline build using stand-ins for npm assets. Local npm downloads failed with `EPERM`, and Chrome closed before the browser check started. The next GitHub push must verify the real npm assets and Chrome startup. No Render call, installer signing or publication took place.
+
+## Optional terminal beta
+
+The [terminal beta](releases.md#publish-the-terminal-beta-on-render) reuses the full editor from a green main push, builds the six helpers with an exact public origin and signs the editor archive and installer checksums with a separate Ed25519 project key. Beta publishing requires an owner-reviewed GitHub prerelease. The stable installer workflow retains its platform certificate requirements.
+
+Local checks passed 14 JavaScript tests. A simulated workflow verified all ten release files and rejected a stale tag and failed packaging. The full editor compiled with local stand-ins for npm assets. An isolated Intel Mac build compiled the helper with a test HTTPS origin and the desktop executable. Tauri's file watcher could not start here. A local app assembled with the rebuilt executables passed ad hoc signature and URL scheme checks. Fresh DMGs, the Windows installer, Ubuntu packages, Chrome startup, live deployment and downloaded installer acceptance still need hosted or device verification. No release or deployment was created.

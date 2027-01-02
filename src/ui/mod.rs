@@ -19,6 +19,9 @@ use leptos::task::spawn_local;
 use crate::state::{AppState, HelperStatus, PanelTab, Session, SidebarView, ToastKind};
 use crate::{actions, editor, github, helper, logging, route, storage, tabs, theme};
 
+// Web releases work without any locally installed companion.
+const WEB_ONLY: bool = option_env!("FERROCODE_WEB_ONLY").is_some();
+
 /// Shows `tab` in the bottom panel, or closes the panel if it is already
 /// showing it.
 fn toggle_panel(state: AppState, tab: PanelTab) {
@@ -50,7 +53,9 @@ pub fn App() -> impl IntoView {
     theme::start(state);
 
     spawn_local(actions::restore_session(state));
-    helper::start(state);
+    if !WEB_ONLY {
+        helper::start(state);
+    }
 
     // Remember open tabs and expanded folders across reloads, per repository.
     Effect::new(move |_| {
@@ -252,14 +257,16 @@ fn ActivityBar() -> impl IntoView {
                 </Show>
             </button>
             <div class="activity-spacer"></div>
-            <button
-                class="activity"
-                class:active=move || state.panel_open.get() && state.panel_tab.get() == PanelTab::Terminal
-                title="Terminal"
-                on:click=move |_| toggle_panel(state, PanelTab::Terminal)
-            >
-                <i class="codicon codicon-terminal"></i>
-            </button>
+            {(!WEB_ONLY).then(|| view! {
+                <button
+                    class="activity"
+                    class:active=move || state.panel_open.get() && state.panel_tab.get() == PanelTab::Terminal
+                    title="Terminal"
+                    on:click=move |_| toggle_panel(state, PanelTab::Terminal)
+                >
+                    <i class="codicon codicon-terminal"></i>
+                </button>
+            })}
             <button
                 class="activity"
                 class:active=move || state.panel_open.get() && state.panel_tab.get() == PanelTab::Output
@@ -408,14 +415,16 @@ fn StatusBar() -> impl IntoView {
                 <i class="codicon codicon-symbol-color"></i>
                 {theme_name}
             </button>
-            <button
-                class="status-item status-button"
-                title="Toggle the terminal"
-                on:click=move |_| toggle_panel(state, PanelTab::Terminal)
-            >
-                <i class="codicon codicon-terminal"></i>
-                {helper_label}
-            </button>
+            {(!WEB_ONLY).then(|| view! {
+                <button
+                    class="status-item status-button"
+                    title="Toggle the terminal"
+                    on:click=move |_| toggle_panel(state, PanelTab::Terminal)
+                >
+                    <i class="codicon codicon-terminal"></i>
+                    {helper_label}
+                </button>
+            })}
             <button
                 class="status-item status-button"
                 title="Toggle the Output panel"

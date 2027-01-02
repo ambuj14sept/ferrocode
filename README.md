@@ -54,9 +54,16 @@ the helper from a terminal application that is already allowed works too.
 
 ### Hosting the editor
 
-For a local development site use Trunk. For a public release use
-[the signed release workflow](docs/releases.md). The production build
-includes the editor, icons and terminal libraries on the same origin.
+Use Trunk for local development. To ship the editor with Terminal and Builds
+before publisher certificates are available, [publish the terminal beta](docs/releases.md#publish-the-terminal-beta-on-render).
+The beta includes a project signature for release integrity. Windows and
+macOS may block installation. Keep security protections enabled.
+
+For publisher-signed installers, follow the
+[stable release workflow](docs/releases.md#configure-once-in-the-owners-accounts).
+The optional [browser-only build](docs/releases.md#launch-the-web-editor-on-render)
+omits Terminal, Builds and installer downloads.
+The full build hosts the editor, icons and terminal libraries together.
 The companion accepts exactly the HTTPS origin configured at build time.
 Local development binaries also support additional pages through
 `--allow-origin`. Modern browsers can ask for local network access.

@@ -4,7 +4,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync, unlinkSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { config, stable, packages, seal, validate, deploymentURL, deploy, manifestName } from './release.mjs';
+import { config, stable, packages, seal, validate, deploymentURL, deploy, deployWeb, webManifest, manifestName } from './release.mjs';
 
 test('only stable versions are accepted', () => {
   for (const tag of ['main','ferrocode-build-main','v1.2','v1.2.3-beta','v01.2.3']) assert(!stable(tag));
@@ -51,4 +51,33 @@ test('published bytes and deployment are pinned to the signed release, with no n
     await assert.rejects(deploy(dir,cfg,publicKey,hook,fake));
     assert.equal(calls,0);
   } finally { rmSync(dir,{force:true,recursive:true}); }
+});
+
+test('web releases require a distinct stable tag and wait for the correct site and commit', async () => {
+  const env = {
+    TAG: 'web-v0.1.0', SOURCE_SHA: 'a'.repeat(40),
+    FERROCODE_EDITOR_ORIGIN: 'https://editor.example.com',
+    RENDER_WEB_DEPLOY_HOOK: 'https://api.render.com/deploy/srv-web?key=fake',
+  };
+  const calls = [];
+  const fake = async (url, opts) => {
+    const endpoint = new URL(url);
+    calls.push(endpoint);
+    if (opts.method === 'POST') return {ok: true};
+    const sha = endpoint.searchParams.get('check') === '0' ? 'b'.repeat(40) : env.SOURCE_SHA;
+    const data = endpoint.pathname === '/' ? '<meta name="ferrocode-commit" content="' + sha + '">' : webManifest(sha);
+    return {ok: true, text: async () => data};
+  };
+  const skipPause = async () => {};
+  for (const changes of [
+    {TAG:'v0.1.0'}, {TAG:'web-v1.0.0-beta'}, {TAG:'web-v01.0.0'},
+    {TAG:'ferrocode-build-main'}, {SOURCE_SHA:'main'}, {FERROCODE_EDITOR_ORIGIN:'http://example.org'},
+    {RENDER_WEB_DEPLOY_HOOK:undefined, RENDER_DEPLOY_HOOK:env.RENDER_WEB_DEPLOY_HOOK},
+  ]) await assert.rejects(deployWeb({...env, ...changes}, fake, skipPause));
+  assert.equal(calls.length, 0);
+  await deployWeb(env, fake, skipPause);
+  assert.equal(calls.length, 5);
+  assert.equal(calls[0].searchParams.get('ref'), env.SOURCE_SHA);
+  assert(calls.slice(1).every(url => url.origin === env.FERROCODE_EDITOR_ORIGIN));
+  assert.deepEqual(JSON.parse(webManifest(env.SOURCE_SHA)), {mode:'web-only', commit:env.SOURCE_SHA, assets:[]});
 });

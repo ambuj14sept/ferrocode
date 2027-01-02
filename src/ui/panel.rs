@@ -6,7 +6,7 @@ use ferrocode_core::terminal_view::{CloseAction, TerminalView};
 use leptos::html;
 use leptos::prelude::*;
 
-use super::log_panel;
+use super::{log_panel, WEB_ONLY};
 use crate::helper;
 use crate::state::{AppState, HelperStatus, PanelTab, ToastKind};
 
@@ -29,23 +29,25 @@ pub fn BottomPanel() -> impl IntoView {
                 >
                     "Output"
                 </button>
-                <button
-                    class="panel-tab"
-                    class:active=move || tab.get() == PanelTab::Terminal
-                    on:click=move |_| tab.set(PanelTab::Terminal)
-                >
-                    "Terminal"
-                </button>
-                <button
-                    class="panel-tab"
-                    class:active=move || tab.get() == PanelTab::Builds
-                    on:click=move |_| tab.set(PanelTab::Builds)
-                >
-                    "Builds"
-                    <Show when=move || { build_count() > 0 }>
-                        <span class="panel-tab-count">{build_count}</span>
-                    </Show>
-                </button>
+                {(!WEB_ONLY).then(|| view! {
+                    <button
+                        class="panel-tab"
+                        class:active=move || tab.get() == PanelTab::Terminal
+                        on:click=move |_| tab.set(PanelTab::Terminal)
+                    >
+                        "Terminal"
+                    </button>
+                    <button
+                        class="panel-tab"
+                        class:active=move || tab.get() == PanelTab::Builds
+                        on:click=move |_| tab.set(PanelTab::Builds)
+                    >
+                        "Builds"
+                        <Show when=move || { build_count() > 0 }>
+                            <span class="panel-tab-count">{build_count}</span>
+                        </Show>
+                    </button>
+                })}
                 <span class="status-spacer"></span>
                 <button
                     class="icon-btn"
@@ -58,12 +60,14 @@ pub fn BottomPanel() -> impl IntoView {
             <Show when=move || showing(PanelTab::Output)>
                 <log_panel::LogPanel/>
             </Show>
-            <div class="panel-page" class:hidden=move || tab.get() != PanelTab::Terminal>
-                <TerminalPanel/>
-            </div>
-            <Show when=move || showing(PanelTab::Builds)>
-                <BuildsPanel/>
-            </Show>
+            {(!WEB_ONLY).then(|| view! {
+                <div class="panel-page" class:hidden=move || tab.get() != PanelTab::Terminal>
+                    <TerminalPanel/>
+                </div>
+                <Show when=move || showing(PanelTab::Builds)>
+                    <BuildsPanel/>
+                </Show>
+            })}
         </section>
     }
 }

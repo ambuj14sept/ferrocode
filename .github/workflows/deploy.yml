@@ -46,3 +46,73 @@ jobs:
         env:
           RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
         run: node scripts/release.mjs deploy assets
+
+  web-only:
+    if: >-
+      github.event.release.prerelease == false &&
+      github.event.release.draft == false &&
+      startsWith(github.event.release.tag_name, 'web-v')
+    environment: web-production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      SOURCE_SHA: ${{ github.sha }}
+      FERROCODE_EDITOR_ORIGIN: ${{ vars.FERROCODE_EDITOR_ORIGIN }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require a stable web tag and successful main CI for the exact release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^web-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq '.sha')" = "$SOURCE_SHA"
+          gh run list --workflow ci.yml --event push --branch main --commit "$SOURCE_SHA" \
+            --limit 1 --json headSha,conclusion | jq -e --arg sha "$SOURCE_SHA" \
+            '.[0] | .headSha == $sha and .conclusion == "success"'
+      - name: Deploy the web-only editor and verify the live commit
+        env:
+          RENDER_WEB_DEPLOY_HOOK: ${{ secrets.RENDER_WEB_DEPLOY_HOOK }}
+        run: node scripts/release.mjs deploy-web
+
+  terminal-beta:
+    if: >-
+      github.event.release.prerelease == true &&
+      github.event.release.draft == false &&
+      startsWith(github.event.release.tag_name, 'beta-')
+    environment: beta-production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      SOURCE_SHA: ${{ github.sha }}
+      FERROCODE_EDITOR_ORIGIN: ${{ vars.FERROCODE_EDITOR_ORIGIN }}
+      BETA_PUBLIC_KEY: ${{ vars.BETA_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require a published beta from the matching successful main workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$TAG" = "beta-${SOURCE_SHA:0:12}"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$SOURCE_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = public
+          gh run list --workflow beta.yml --event workflow_dispatch --branch main --commit "$SOURCE_SHA" \
+            --status success --json headSha,conclusion | jq -e --arg sha "$SOURCE_SHA" \
+            'any(.[]; .headSha == $sha and .conclusion == "success")'
+          gh release download "$TAG" --dir assets
+          node scripts/beta.mjs validate
+      - name: Deploy the verified editor and check live HTML and installer metadata
+        env:
+          RENDER_BETA_DEPLOY_HOOK: ${{ secrets.RENDER_BETA_DEPLOY_HOOK }}
+        run: node scripts/beta.mjs deploy

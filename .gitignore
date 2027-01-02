@@ -1,5 +1,7 @@
 /target
 /dist
+/dist-web
+/dist-beta
 /e2e/node_modules
 /e2e/out
 .DS_Store

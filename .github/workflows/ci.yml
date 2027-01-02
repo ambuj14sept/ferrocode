@@ -20,11 +20,30 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup target add wasm32-unknown-unknown
-      - run: node --test scripts/*.test.mjs
       - run: cargo test --locked -p ferrocode-core
       - run: cargo check --locked -p ferrocode --target wasm32-unknown-unknown
       - run: cargo install trunk --locked
       - run: node scripts/build-web.mjs --test
+      - name: Verify pairing, installers and the beta archive using the built editor
+        env:
+          TEST_EDITOR_DIST: dist
+        run: node --test scripts/*.test.mjs
+      - name: Verify the separate web-only package at this commit
+        env:
+          RENDER_GIT_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          bash scripts/render-web.sh
+          grep -Fq 'coming soon' dist-web/index.html
+          FERROCODE_WEB_ENABLED=1 bash scripts/render-web.sh
+          grep -Fq "content=\"$GITHUB_SHA\"" dist-web/index.html
+          jq -e --arg sha "$GITHUB_SHA" '.mode == "web-only" and .commit == $sha and .assets == []' dist-web/release.json
+      - name: Check web-only controls and startup in Chrome
+        env:
+          WEB_DIST: dist-web
+        run: |
+          npm ci --prefix e2e
+          node e2e/serve-local.js webonly
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: editor-test

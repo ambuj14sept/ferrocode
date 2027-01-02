@@ -1582,6 +1582,7 @@ a.btn {
 .helper-downloads, .terminal-pair { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 .helper-downloads { color: var(--text); font-size: 12px; }
 .helper-downloads select, .helper-port { color: var(--text-strong); background: var(--input); border: 1px solid var(--input-border); border-radius: 4px; padding: 5px; max-width: 100%; }
+.helper-beta-notice { flex-basis: 100%; line-height: 1.5; color: var(--text-strong); }
 .helper-downloads a:not([href]) { opacity: .5; pointer-events: none; }
 .terminal-help summary { cursor: pointer; }
 .terminal-pair .helper-code { letter-spacing: .12em; max-width: 15em; }

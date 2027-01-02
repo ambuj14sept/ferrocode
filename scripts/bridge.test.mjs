@@ -147,7 +147,7 @@ test('late abort of a released tab lock cannot call an old WASM callback', async
   assert.deepEqual(lost, ['new']);
 });
 
-async function installerMenu(origin, manifest, platform = 'macOS', architecture = 'arm') {
+async function installerMenu(origin, manifest, platform = 'macOS', architecture = 'arm', meta = {}) {
   globalThis.location = new URL(origin + '/#/demo/orbity@main');
   Object.defineProperty(globalThis, 'navigator', {configurable:true, value:{userAgentData:{
     platform, getHighEntropyValues: async () => ({architecture}),
@@ -159,6 +159,7 @@ async function installerMenu(origin, manifest, platform = 'macOS', architecture 
   globalThis.Option = class {constructor(text,value){Object.assign(this,{text,value});}};
   globalThis.document = {
     baseURI:location.href,
+    querySelector(selector) { return {content:meta[selector]}; },
     createElement() {
       return {
         options:[], setAttribute(k,v){this[k]=v;}, removeAttribute(k){delete this[k];},
@@ -167,7 +168,7 @@ async function installerMenu(origin, manifest, platform = 'macOS', architecture 
       };
     },
   };
-  const element = {replaceChildren(link,heading,select){Object.assign(this,{link,heading,select});}};
+  const element = {replaceChildren(link,heading,select,notice){Object.assign(this,{link,heading,select,notice});}};
   await bridge.installers(element,4);
   return element;
 }
@@ -248,4 +249,34 @@ test('a background model refresh leaves keyboard input in the terminal', async (
     globalThis.window = originalWindow;
     globalThis.document = originalDocument;
   }
+});
+
+test('beta downloads stay on the built commit and repository and disclose platform warnings', async () => {
+  const {packages} = await import('./release.mjs');
+  const origin = 'https://editor.example';
+  const commit = 'a'.repeat(40);
+  const version = 'beta-' + commit.slice(0,12);
+  const base = 'https://github.com/example/editor/releases/download/' + version + '/';
+  const meta = {'meta[name="ferrocode-commit"]':commit, 'meta[name="ferrocode-beta"]':base};
+  const assets = packages.map(p => ({...p, size:123, sha256:'e'.repeat(64), url:base+p.name}));
+  const manifest = {origin, protocol:4, version, commit, channel:'beta', assets};
+  const menu = await installerMenu(origin,manifest,'macOS','arm',meta);
+  assert.equal(menu.link.href, assets[0].url);
+  assert.match(menu.link.textContent, /beta/);
+  assert.match(menu.notice.textContent, /notarized/);
+  const win = await installerMenu(origin,manifest,'Windows','x86',meta);
+  assert.equal(win.link.href,assets[2].url);
+  assert.match(win.notice.textContent,/SmartScreen/);
+  const linux = await installerMenu(origin,manifest,'Linux','x86',meta);
+  assert(!linux.link.href);
+  linux.select.value = assets[4].url;
+  linux.select.onchange();
+  assert.equal(linux.link.href,assets[4].url);
+  assert.match(linux.notice.textContent,/checksums/);
+  for (const change of [{channel:undefined}, {version:'v0.1.0'}, {protocol:3}, {preview:true},
+    {commit:'b'.repeat(40)}, {origin:'https://other.example'}, {assets:assets.slice(1)},
+    {assets:assets.map(a => ({...a, url:a.url.replace('/example/', '/another/')}))}]) {
+    assert(!(await installerMenu(origin,{...manifest,...change},'macOS','arm',meta)).link);
+  }
+  assert(!(await installerMenu(origin,manifest)).link);
 });

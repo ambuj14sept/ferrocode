@@ -199,7 +199,16 @@ export async function installers(element, protocol) {
     const manifest = await response.json();
     if (manifest.protocol !== protocol) throw new Error();
     const preview = manifest.preview === true;
-    if (preview) {
+    const beta = manifest.channel === 'beta';
+    const pinnedBase = document.querySelector?.('meta[name="ferrocode-beta"]')?.content;
+    if (beta || pinnedBase) {
+      const commit = document.querySelector('meta[name="ferrocode-commit"]')?.content;
+      if (!beta || preview || !/^[a-f0-9]{40}$/.test(commit) || manifest.commit !== commit ||
+          manifest.version !== 'beta-' + commit.slice(0, 12) || location.protocol !== 'https:' ||
+          manifest.origin !== location.origin ||
+          !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/releases\/download\/beta-[a-f0-9]{12}\/$/.test(pinnedBase) ||
+          !pinnedBase.endsWith('/' + manifest.version + '/')) throw new Error();
+    } else if (preview) {
       if (!['http://localhost:8080', 'http://127.0.0.1:8080'].includes(location.origin)) throw new Error();
     } else if (manifest.origin !== location.origin || !/^v\d+\.\d+\.\d+$/.test(manifest.version)) {
       throw new Error();
@@ -219,12 +228,15 @@ export async function installers(element, protocol) {
         return file.os === 'macos' && file.name === 'Ferrocode-preview-' + file.arch + '.zip' &&
           file.url === '/installers/' + file.name;
       }
+      if (beta && file.url !== pinnedBase + file.name) return false;
       const suffix = '/releases/download/' + manifest.version + '/' + file.name;
       return /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/releases\/download\//.test(file.url) &&
         /^[\w.-]+\.(dmg|exe|deb)$/.test(file.name) && file.url.endsWith(suffix) &&
         new URL(file.url).pathname.split('/').length === 7;
     });
-    if (!assets.length) throw new Error();
+    if (!assets.length || (beta && (assets.length !== 6 || new Set(assets.map(a => a.url)).size !== 6))) {
+      throw new Error();
+    }
     for (const file of assets) {
       const arch = file.os === 'macos' ? (file.arch === 'arm64' ? 'Apple Silicon' : 'Intel') : 'x64';
       const label = [labels[file.os], file.distro, arch, '·', (file.size / 1048576).toFixed(1), 'MB'].filter(Boolean).join(' ');
@@ -239,9 +251,20 @@ export async function installers(element, protocol) {
       select.add(new Option(prompt, ''), 0);
       select.selectedIndex = 0;
     }
+    const notice = document.createElement('span');
+    notice.className = 'helper-beta-notice';
+    notice.setAttribute('role', 'status');
     const choose = () => {
       const file = assets.find(a => a.url === select.value);
-      link.textContent = (preview ? 'Download local preview ' : 'Download ') + manifest.version;
+      link.textContent = beta ? 'Download beta helper' :
+        (preview ? 'Download local preview ' : 'Download ') + manifest.version;
+      if (beta) {
+        const warning = file?.os === 'macos' ? 'Ad hoc signature only. Apple has not notarized this app. macOS may block it.' :
+          file?.os === 'windows' ? 'No Windows publisher signature. SmartScreen may warn or block installation.' :
+          file?.os === 'ubuntu' ? 'Check the signed release checksums before installing the Debian package.' :
+          'Choose your system. macOS and Windows may block this early build.';
+        notice.textContent = 'Beta · ' + warning + ' Keep security protections enabled.';
+      }
       if (!file) {
         link.removeAttribute('href');
         link.removeAttribute('title');
@@ -256,7 +279,7 @@ export async function installers(element, protocol) {
     choose();
     const heading = document.createElement('span');
     heading.textContent = preview ? 'Development ZIP · Mac only' : 'Other platforms';
-    element.replaceChildren(link, heading, select);
+    element.replaceChildren(link, heading, select, ...(beta ? [notice] : []));
   } catch {
     element.textContent = 'No matching installer is published for this editor yet. You can connect an installed helper.';
   }
